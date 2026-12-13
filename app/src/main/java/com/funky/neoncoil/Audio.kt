@@ -13,17 +13,20 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * All audio is synthesized at startup (no asset files): SFX go through SoundPool,
- * the music is a seamless 15-second synthwave loop played by a static AudioTrack.
+ * All audio is synthesized on the device (no asset files): SFX go through SoundPool,
+ * and each world has its own procedurally generated music loop, played by a static
+ * AudioTrack and swapped when the world changes.
  */
 class Audio(ctx: Context) {
     private val pool = SoundPool.Builder()
@@ -42,16 +45,38 @@ class Audio(ctx: Context) {
     private var paused = false
     private var rate = 1f
 
+    /** Generation happens off the UI thread, one job at a time, in submission order. */
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "audio-gen").apply { isDaemon = true } }
+    @Volatile private var wanted = -1
+    @Volatile private var released = false
+    private var playing = -1
+    private val cache = LinkedHashMap<Int, ShortArray>()
+
     init {
         val dir = File(ctx.cacheDir, "nc_sfx_v1").apply { mkdirs() }
-        Thread({
-            try { genSfx(dir) } catch (_: Throwable) { }
-            try { buildMusic() } catch (_: Throwable) { }
-        }, "audio-gen").start()
+        worker.execute { try { genSfx(dir) } catch (_: Throwable) { } }
+        setTheme(0)
+    }
+
+    /** Switches the music to world [i]'s track (generated in the background on first use). */
+    fun setTheme(i: Int) {
+        val idx = i.coerceIn(0, THEMES.size - 1)
+        if (idx == wanted || released) return
+        wanted = idx
+        if (!worker.isShutdown) worker.execute {
+            if (wanted != idx) return@execute
+            try {
+                val data = cache[idx] ?: genMusic(THEMES[idx].music).also {
+                    cache[idx] = it
+                    while (cache.size > 3) cache.remove(cache.keys.first())
+                }
+                if (wanted == idx) startTrack(idx, data)
+            } catch (_: Throwable) { }
+        }
     }
 
     fun play(name: String, vol: Float = 1f, rate: Float = 1f, gapMs: Long = 0L) {
-        if (!soundOn) return
+        if (!soundOn || released) return
         val id = ids[name] ?: return
         if (gapMs > 0L) {
             val now = SystemClock.uptimeMillis()
@@ -77,6 +102,19 @@ class Audio(ctx: Context) {
         }
     }
 
+    /** Frees the music track, the sound pool and the generator thread (when the activity goes away). */
+    fun release() {
+        released = true
+        worker.shutdownNow()
+        synchronized(this) {
+            try { track?.stop() } catch (_: Exception) { }
+            try { track?.release() } catch (_: Exception) { }
+            track = null
+            playing = -1
+        }
+        try { pool.release() } catch (_: Exception) { }
+    }
+
     fun pause() {
         pool.autoPause()
         synchronized(this) {
@@ -93,8 +131,8 @@ class Audio(ctx: Context) {
         }
     }
 
-    private fun buildMusic() {
-        val data = genMusic()
+    private fun startTrack(idx: Int, data: ShortArray) {
+        if (idx == playing) return
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_GAME)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -108,11 +146,17 @@ class Audio(ctx: Context) {
         tr.write(data, 0, data.size)
         tr.setLoopPoints(0, data.size, -1)
         tr.setVolume(0.5f)
+        val old: AudioTrack?
         synchronized(this) {
+            if (released) { tr.release(); return }
+            old = track
             track = tr
-            tr.playbackRate = (MUSIC_SR * rate).toInt()
+            playing = idx
+            try { tr.playbackRate = (MUSIC_SR * rate).toInt() } catch (_: Exception) { }
             if (musicOn && !paused) tr.play()
         }
+        try { old?.stop() } catch (_: Exception) { }
+        try { old?.release() } catch (_: Exception) { }
     }
 
     // ------------------------------------------------------------------
@@ -201,94 +245,141 @@ class Audio(ctx: Context) {
 
     private fun sq(phaseCycles: Double): Double = if (phaseCycles - floor(phaseCycles) < 0.5) 1.0 else -1.0
 
-    private fun genMusic(): ShortArray {
+    /**
+     * Renders one seamless loop for a world: drums, bass, arpeggio and pad over a
+     * four-chord progression. Every note wraps around the loop end, so it loops cleanly.
+     */
+    private fun genMusic(m: MusicDef): ShortArray {
         val sr = MUSIC_SR
-        val beat = 60.0 / 124.0
-        val bars = 8
+        val beat = 60.0 / m.bpm
+        val bars = if (m.bpm >= 110.0) 8 else 4
+        val chordLen = beat * 4 * (bars / 4)
         val total = (bars * 4 * beat * sr).toInt()
         val out = FloatArray(total)
-        val rng = Random(42)
-        val bassRoots = doubleArrayOf(110.0, 87.31, 130.81, 98.0)
-        val arpNotes = arrayOf(
-            doubleArrayOf(440.0, 523.25, 659.25, 880.0),
-            doubleArrayOf(349.23, 440.0, 523.25, 698.46),
-            doubleArrayOf(523.25, 659.25, 783.99, 1046.5),
-            doubleArrayOf(392.0, 493.88, 587.33, 783.99),
-        )
-        fun duck(t: Double): Double {
-            val inBeat = t % beat
-            return 1.0 - 0.6 * exp(-inBeat * 12)
-        }
-        // drums
-        for (b in 0 until bars * 4) {
-            val s0 = (b * beat * sr).toInt()
+        val rng = Random(m.bpm.toLong() * 7919 + m.root.toLong())
+        fun hz(semi: Int, base: Double) = base * 2.0.pow(semi / 12.0)
+        fun chordAt(t: Double) = m.chords[(t / chordLen).toInt() % m.chords.size]
+        fun note(ch: IntArray, k: Int) = ch[k % ch.size] + 12 * (k / ch.size)
+        val duckDepth = if (m.drums == 0) 0.6 else 0.4
+        fun duck(t: Double) = 1.0 - duckDepth * exp(-(t % beat) * 12)
+        fun put(i: Int, v: Double) { out[i % total] += v.toFloat() }
+
+        // drums, on a sixteenth-note grid
+        fun kick(t0: Double, vol: Double) {
+            val s0 = (t0 * sr).toInt()
             var ph = 0.0
             for (i in 0 until (0.28 * sr).toInt()) {
-                val idx = s0 + i; if (idx >= total) break
                 val t = i.toDouble() / sr
                 ph += (48 + 110 * exp(-t * 28)) / sr
-                out[idx] += (sin(2 * PI * ph) * exp(-t * 9) * 0.95).toFloat()
+                put(s0 + i, sin(2 * PI * ph) * exp(-t * 9) * 0.95 * vol)
             }
-            if (b % 2 == 1) {
-                for (i in 0 until (0.22 * sr).toInt()) {
-                    val idx = s0 + i; if (idx >= total) break
-                    val t = i.toDouble() / sr
-                    out[idx] += ((rng.nextGaussian() * 0.32 * exp(-t * 16)) + sin(2 * PI * 190 * t) * 0.22 * exp(-t * 26)).toFloat()
+        }
+        fun snare(t0: Double, vol: Double) {
+            val s0 = (t0 * sr).toInt()
+            for (i in 0 until (0.22 * sr).toInt()) {
+                val t = i.toDouble() / sr
+                put(s0 + i, (rng.nextGaussian() * 0.32 * exp(-t * 16) + sin(2 * PI * 190 * t) * 0.22 * exp(-t * 26)) * vol)
+            }
+        }
+        fun hat(t0: Double, vol: Double) {
+            val s0 = (t0 * sr).toInt()
+            var prev = 0.0
+            for (i in 0 until (0.05 * sr).toInt()) {
+                val t = i.toDouble() / sr
+                val n = rng.nextGaussian()
+                put(s0 + i, (n - prev) * 0.07 * exp(-t * 70) * vol)
+                prev = n
+            }
+        }
+        val six = beat / 4
+        for (step in 0 until bars * 16) {
+            val t0 = step * six
+            val p = step % 16
+            when (m.drums) {
+                0 -> { // four on the floor
+                    if (p % 4 == 0) kick(t0, 1.0)
+                    if (p == 4 || p == 12) snare(t0, 1.0)
+                    if (p % 4 == 2) hat(t0, 1.0) else if (p % 4 == 0) hat(t0, 0.6)
                 }
-            }
-            for (half in 0..1) {
-                val hs = s0 + if (half == 0) (0.5 * beat * sr).toInt() else 0
-                var prev = 0.0
-                for (i in 0 until (0.05 * sr).toInt()) {
-                    val idx = hs + i; if (idx >= total || idx < 0) break
-                    val t = i.toDouble() / sr
-                    val n = rng.nextGaussian()
-                    out[idx] += ((n - prev) * 0.07 * exp(-t * 70) * (if (half == 0) 1.0 else 0.6)).toFloat()
-                    prev = n
+                1 -> { // half-time
+                    if (p == 0 || p == 10) kick(t0, 1.0)
+                    if (p == 8) snare(t0, 1.15)
+                    if (p % 2 == 0) hat(t0, if (p % 4 == 2) 0.9 else 0.45)
+                }
+                else -> { // broken beat
+                    if (p == 0 || p == 6 || p == 10) kick(t0, if (p == 0) 1.0 else 0.8)
+                    if (p == 4 || p == 12) snare(t0, 1.0)
+                    if (p == 15 && (step / 16) % 2 == 1) snare(t0, 0.45)
+                    hat(t0, if (p % 4 == 2) 0.95 else if (p % 2 == 0) 0.55 else 0.3)
                 }
             }
         }
-        // bass: eighth notes
+
+        // bass, on eighth notes
         for (s in 0 until bars * 8) {
             val t0 = s * beat / 2
-            val chord = (s / 16) % 4
-            val f = bassRoots[chord] * (if (s % 4 == 2) 2.0 else 1.0)
+            val pos = s % 8
+            if (m.drums == 1 && pos != 0 && pos != 3 && pos != 4 && pos != 6) continue
+            val ch = chordAt(t0 + 1e-6)
+            val oct = when (m.drums) {
+                0 -> if (s % 4 == 2) 2.0 else 1.0
+                2 -> if (pos == 3 || pos == 7) 2.0 else 1.0
+                else -> 1.0
+            }
+            val f = hz(ch[0], m.root) * oct
             val s0 = (t0 * sr).toInt()
-            val len = (beat / 2 * 0.92 * sr).toInt()
+            val len = (beat / 2 * (if (m.drums == 1) 1.7 else 0.92) * sr).toInt()
+            val decay = if (m.drums == 1) 3.0 else 5.0
             for (i in 0 until len) {
-                val idx = s0 + i; if (idx >= total) break
                 val t = i.toDouble() / sr
-                val env = min(1.0, t * 300) * exp(-t * 5)
+                val env = min(1.0, t * 300) * exp(-t * decay) * min(1.0, (len - i) / 200.0)
                 var v = 0.0
-                for (h in 1..5) v += sin(2 * PI * f * h * t) / h
-                out[idx] += (v * 0.22 * env * duck(t0 + t)).toFloat()
+                when (m.bassWave) {
+                    0 -> for (h in 1..5) v += sin(2 * PI * f * h * t) / h
+                    1 -> { var h = 1; while (h <= 9) { v += sin(2 * PI * f * h * t) / h; h += 2 } }
+                    else -> { for (h in 1..8) v += sin(2 * PI * f * h * t) / h; v += sin(2 * PI * f * 1.006 * t) * 0.5 }
+                }
+                put(s0 + i, v * 0.22 * env * duck(t0 + t))
             }
         }
-        // arpeggio: sixteenth notes
-        val pattern = intArrayOf(0, 1, 2, 3, 2, 1, 2, 3)
+
+        // arpeggio, on sixteenth notes
+        val arpBase = m.root * m.arpOct
+        val arp = FloatArray(total)
         for (s in 0 until bars * 16) {
-            val t0 = s * beat / 4
-            val chord = (s / 32) % 4
-            val f = arpNotes[chord][pattern[s % 8]]
+            val t0 = s * six
+            val ch = chordAt(t0 + 1e-6)
+            val f = hz(note(ch, m.arp[s % m.arp.size]), arpBase)
             val s0 = (t0 * sr).toInt()
-            val len = (beat / 4 * sr).toInt()
+            val len = (six * sr).toInt()
             for (i in 0 until len) {
-                val idx = s0 + i; if (idx >= total) break
                 val t = i.toDouble() / sr
-                val env = min(1.0, t * 400) * exp(-t * 16)
-                out[idx] += ((sin(2 * PI * f * t) + sin(6 * PI * f * t) * 0.25) * 0.085 * env).toFloat()
+                val env = min(1.0, t * 400) * exp(-t * 16) * min(1.0, (len - i) / 60.0)
+                arp[(s0 + i) % total] += ((sin(2 * PI * f * t) + sin(6 * PI * f * t) * m.bright) * 0.085 * env).toFloat()
             }
         }
-        // pad
+
+        // pad: the chord an octave under the arpeggio
+        val padBase = arpBase / 2
         for (i in 0 until total) {
             val t = i.toDouble() / sr
-            val chord = ((t / (beat * 8)).toInt()) % 4
-            val ct = t % (beat * 8)
-            val env = min(1.0, ct / 0.3) * min(1.0, (beat * 8 - ct) / 0.3)
-            val n = arpNotes[chord]
-            val v = sin(2 * PI * n[0] / 2 * t) + sin(2 * PI * n[1] / 2 * t) * 0.7 + sin(2 * PI * n[2] / 2 * t) * 0.5
-            out[i] += (v * 0.045 * env * duck(t)).toFloat()
+            val ch = chordAt(t)
+            val ct = t % chordLen
+            val env = min(1.0, ct / 0.3) * min(1.0, (chordLen - ct) / 0.3)
+            val v = sin(2 * PI * hz(ch[0], padBase) * t) + sin(2 * PI * hz(ch[1], padBase) * t) * 0.7 +
+                sin(2 * PI * hz(ch[2], padBase) * t) * 0.5
+            arp[i] += (v * 0.045 * env * duck(t)).toFloat()
         }
+        if (m.crush) {
+            // sample-and-hold plus 5-bit steps: a broken-cartridge sound for the glitch world
+            var held = 0f
+            for (i in 0 until total) {
+                if (i % 3 == 0) held = Math.round(arp[i] * 24f) / 24f
+                arp[i] = held
+            }
+        }
+        for (i in 0 until total) out[i] += arp[i]
+
         var peak = 0f
         for (v in out) peak = max(peak, abs(v))
         val g = if (peak > 0f) 0.85f / peak else 1f

@@ -20,6 +20,19 @@ class Store(ctx: Context) {
     var sound: Boolean get() = p.getBoolean("sound", true); set(v) = p.edit().putBoolean("sound", v).apply()
     var music: Boolean get() = p.getBoolean("music", true); set(v) = p.edit().putBoolean("music", v).apply()
 
+    /** Bitmask of enemy types (and elites) the player has already been introduced to. */
+    var seen: Int get() = int("seen"); set(v) = put("seen", v)
+    /** Highest playable campaign level (1-based); LEVELS.size + 1 once the campaign is done. */
+    var unlocked: Int get() = int("unlocked", 1); set(v) = put("unlocked", v)
+    var endlessBest: Int get() = int("endlessBest"); set(v) = put("endlessBest", v)
+
+    /** Stars earned on a level as a 3-bit mask (clear, 50% HP, big coil). */
+    fun stars(num: Int) = int("st$num")
+    fun setStars(num: Int, mask: Int) = put("st$num", mask)
+    fun starCount(num: Int) = Integer.bitCount(stars(num))
+    fun worldStars(w: Int): Int { var s = 0; for (k in 1..STAGES) s += starCount(w * STAGES + k); return s }
+    fun totalStars(): Int { var s = 0; for (l in LEVELS) s += starCount(l.num); return s }
+
     fun perk(id: Int) = int("perk$id")
     fun setPerk(id: Int, v: Int) = put("perk$id", v)
 

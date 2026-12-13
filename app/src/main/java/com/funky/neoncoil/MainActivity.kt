@@ -62,4 +62,9 @@ class MainActivity : Activity() {
         super.onResume()
         synchronized(view.game) { view.game.onResume() }
     }
+
+    override fun onDestroy() {
+        synchronized(view.game) { view.game.audio.release() }
+        super.onDestroy()
+    }
 }

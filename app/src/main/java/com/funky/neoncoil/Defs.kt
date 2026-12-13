@@ -84,13 +84,13 @@ object Perk {
         "TOUGH SCALES", "QUICKNESS", "ATTRACTION", "LONG BODY", "WISDOM", "COIL POWER", "SECOND SKIN", "REROLL"
     )
     val DESC = arrayOf(
-        "+10 max HP", "+4% speed", "+12% pickup range", "+12% starting length",
+        "+10 max HP", "+3% speed", "+12% pickup range", "+10% starting length",
         "+8% XP gain", "+15% coil damage", "Revive free once per run", "+1 level-up reroll per run"
     )
-    val MAX = intArrayOf(5, 5, 5, 5, 5, 5, 1, 3)
+    val MAX = intArrayOf(10, 10, 10, 10, 10, 10, 1, 3)
     private val BASE = intArrayOf(60, 60, 50, 80, 80, 100, 400, 120)
 
-    fun cost(id: Int, lvl: Int) = BASE[id] * (lvl + 1) + BASE[id] * lvl * lvl / 2
+    fun cost(id: Int, lvl: Int) = BASE[id] * (lvl + 1) + BASE[id] * lvl * lvl / 3
 }
 
 class Skin(val name: String, val price: Int, val head: Int, val tail: Int, val rainbow: Boolean = false) {

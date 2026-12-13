@@ -11,8 +11,8 @@ android {
         applicationId = "com.funky.neoncoil"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
@@ -37,6 +37,9 @@ android {
         unitTests.all {
             it.systemProperty("screenshotDir", rootProject.file("screenshots").absolutePath)
             it.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+            it.systemProperty("balanceLevels", System.getProperty("balanceLevels") ?: "")
+            it.systemProperty("balanceReps", System.getProperty("balanceReps") ?: "")
+            it.maxHeapSize = "2g"
         }
     }
 }

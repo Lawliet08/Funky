@@ -13,7 +13,6 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -43,6 +42,16 @@ class Enemy {
     var asleep = false
     var finalBoss = false
     var alive = false
+    // behaviour state for dashers, bombers, turrets and bosses
+    var state = 0
+    var tmr = 0f
+    var dx = 0f
+    var dy = 0f
+    var vx = 0f
+    var vy = 0f
+    var dir = 0f
+    var atk = 0
+    var enraged = false
 }
 
 class Shot {
@@ -95,15 +104,17 @@ class Bolt(val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
 }
 
 /**
- * One run of NEON COIL. World units: the short side of the screen is 1000 units.
- * The snake's path is a ring buffer of points; closing a loop with your own body
- * ("a coil") crushes every enemy inside it.
+ * One run of NEON COIL: a campaign level ([lvl]), an endless run, or the menu demo.
+ * World units: the short side of the screen is 1000 units. The snake's path is a ring
+ * buffer of points; closing a loop with your own body ("a coil") crushes every enemy inside it.
  */
 class World(
     val demo: Boolean,
     private val store: Store?,
     private val audio: Audio?,
     private val haptics: Haptics?,
+    val lvl: LevelDef? = null,
+    val endless: Boolean = false,
 ) {
     companion object {
         const val SP = 10f
@@ -118,9 +129,10 @@ class World(
         const val CELL = 50f
         const val GW = 84
         const val GH = 120
-        const val RUN_TIME = 300f
-        const val BOSS1_T = 150f
         const val MAX_LEN = 4500f
+        const val ENDLESS_THEME_T = 120f
+        const val ENDLESS_BOSS_T = 150f
+        const val BLAST_R = 140f
 
         const val DRONE = 0
         const val RUNNER = 1
@@ -128,23 +140,25 @@ class World(
         const val SPITTER = 3
         const val SPLITTER = 4
         const val BOSS = 5
-        val E_COLORS = intArrayOf(
-            0xFFFF3B6B.toInt(), 0xFFFFE14D.toInt(), 0xFFFF8A2B.toInt(),
-            0xFF5CFF8A.toInt(), 0xFFB36BFF.toInt(), 0xFFFF2A4A.toInt()
-        )
-
-        const val SRC_SHOT = 6
-        val SRC_NAMES = arrayOf("A DRONE", "A RUNNER", "A BRUTE", "A SPITTER", "A SPLITTER", "THE MAW", "A BULLET")
+        const val DASHER = 6
+        const val BOMBER = 7
+        const val TOTEM = 8
+        const val NTYPES = 9
+        const val SRC_SHOT = 9
+        private const val ELITE_BIT = 1 shl 12
 
         fun need(l: Int) = 4f + l * 3f + l * l * 0.4f
     }
 
     /** Damage taken by source (enemy type or SRC_SHOT) and the source of the killing blow. */
-    val dmgBy = FloatArray(7)
+    val dmgBy = FloatArray(10)
     var killedBy = -1
 
     private val rnd = Random()
     var skin: Skin = SKINS[0]
+    var themeIdx = lvl?.world ?: 0
+    val theme: Theme get() = THEMES[themeIdx]
+    private val backdrop = Backdrop()
 
     var t = 0f
     var time = 0f
@@ -170,10 +184,14 @@ class World(
     var bestCoil = 0
     var coils = 0
     var bossesKilled = 0
+    var bigCoils = 0
+    var elitesKilled = 0
     var dead = false
     var deadT = 0f
+    /** Level cleared (campaign). */
     var victory = false
     var victoryT = 0f
+    var hpAtClear = 0f
     var revived = false
     var rerolls = 0
     val ups = IntArray(Up.COUNT)
@@ -186,6 +204,8 @@ class World(
     private var pCoil = 1f
 
     var boss: Enemy? = null
+    var bossDef: BossDef = theme.boss
+        private set
     var bossName = ""
     var banner = ""
     var bannerSub = ""
@@ -203,17 +223,13 @@ class World(
     private var loopCd = 0f
     /** Path index where the last coil closed: a new coil must be made of body laid down after it. */
     private var coilMark = 0
-    /** First few runs: introduce each dangerous enemy with a banner the first time it shows up. */
-    private val introBanners = !demo && (store?.runs ?: 0) < 3
-    private var seenTypes = 0
     private var aliveCount = 0
     private var spawnAcc = 0f
     private var nextSwarm = 0
-    private val swarmTimes = floatArrayOf(45f, 105f, 195f, 250f)
-    private var boss1Spawned = false
+    private var nextEndlessSwarm = 45f
+    private var bossSpawned = false
     private var bossWarned = false
-    private var finalWarned = false
-    private var finalSpawned = false
+    private var nextEndlessBoss = ENDLESS_BOSS_T
     private var eliteT = 40f
     private var sparkCd = 0.5f
     private var mineCd = 1f
@@ -231,9 +247,10 @@ class World(
     private var bite = 0f
     private var rpx = 0f
     private var rpy = 0f
+    private val wTmp = FloatArray(NTYPES)
 
     val es = Array(MAXE) { Enemy() }
-    private val shots = Array(320) { Shot() }
+    private val shots = Array(360) { Shot() }
     private val gems = Array(600) { Gem() }
     private val mines = Array(24) { Mine() }
     private val parts = Array(900) { Part() }
@@ -277,6 +294,7 @@ class World(
     private val triPath = Path().apply { moveTo(1.1f, 0f); lineTo(-0.75f, 0.8f); lineTo(-0.75f, -0.8f); close() }
     private val sqPath = Path().apply { addRect(-0.82f, -0.82f, 0.82f, 0.82f, Path.Direction.CW) }
     private val diaPath = Path().apply { moveTo(0f, -1.1f); lineTo(0.85f, 0f); lineTo(0f, 1.1f); lineTo(-0.85f, 0f); close() }
+    private val chevPath = Path().apply { moveTo(1.2f, 0f); lineTo(-0.8f, 0.95f); lineTo(-0.3f, 0f); lineTo(-0.8f, -0.95f); close() }
     private val hexPath = Path().apply {
         for (k in 0 until 6) {
             val a = k * TAU / 6
@@ -285,18 +303,29 @@ class World(
         close()
     }
     private val spikePath = Path().apply { moveTo(0.82f, -0.16f); lineTo(1.3f, 0f); lineTo(0.82f, 0.16f); close() }
+    private val rayPath = Path().apply { moveTo(0.9f, -0.14f); lineTo(1.62f, 0f); lineTo(0.9f, 0.14f); close() }
+    private val starPath = Path().apply {
+        for (k in 0 until 10) {
+            val a = -PIF / 2f + k * PIF / 5f
+            val rr = if (k % 2 == 0) 1f else 0.45f
+            if (k == 0) moveTo(cos(a) * rr, sin(a) * rr) else lineTo(cos(a) * rr, sin(a) * rr)
+        }
+        close()
+    }
 
     init {
         val st = store
         if (st != null && !demo) {
             baseHp = 100f + 10f * st.perk(Perk.HEALTH)
-            pSpeed = 1f + 0.04f * st.perk(Perk.SPEED)
+            pSpeed = 1f + 0.03f * st.perk(Perk.SPEED)
             pMag = 1f + 0.12f * st.perk(Perk.MAGNET)
             pXp = 1f + 0.08f * st.perk(Perk.XP)
             pCoil = 1f + 0.15f * st.perk(Perk.COIL)
-            length = 900f * (1f + 0.12f * st.perk(Perk.LENGTH))
+            length = 900f * (1f + 0.1f * st.perk(Perk.LENGTH))
             rerolls = st.perk(Perk.REROLL)
         }
+        // later levels hit harder but also level you up faster
+        if (lvl != null) pXp *= 1f + 0.02f * (lvl.num - 1)
         ups[Up.SPARK] = 1
         if (demo) { ups[Up.SPARK] = 2; ups[Up.BLADES] = 1; length = 1400f }
         maxHp = baseHp
@@ -306,7 +335,16 @@ class World(
         for (k in n downTo 1) addPoint(hx - cos(ang) * k * SP, hy - sin(ang) * k * SP)
         addPoint(hx, hy)
         camX = hx; camY = hy
-        if (!demo && (store?.runs ?: 0) < 3) spawnTutorial()
+        eliteT = when {
+            lvl?.goal == Goal.ELITES -> 14f
+            lvl != null -> lvl.eliteEvery
+            else -> 35f
+        }
+        if (!demo && lvl?.num == 1 && (store?.runs ?: 0) < 3) spawnTutorial()
+        when {
+            lvl != null && !demo && !tutorial -> showBanner("LEVEL ${lvl.num}", goalText(lvl), theme.accent)
+            endless -> showBanner("ENDLESS", "HOW LONG CAN YOU LAST?", theme.accent)
+        }
     }
 
     fun setView(hw: Float, hh: Float) { halfW = hw; halfH = hh }
@@ -329,6 +367,78 @@ class World(
 
     private fun bodyCount() = min(pathN, (length / SP).toInt() + 1)
     private fun coilDamage() = 50f * (1f + 0.07f * (level - 1)) * pCoil
+    private fun ec(type: Int) = if (type == BOSS) bossDef.color else theme.enemy[type]
+
+    private fun hpMul() = when {
+        lvl != null -> lvl.hpMul
+        endless -> 1f + time / 90f
+        else -> 1f
+    }
+
+    private fun dmgMul() = when {
+        lvl != null -> lvl.dmgMul
+        endless -> 1f + time / 360f
+        else -> 1f
+    }
+
+    private fun spdMul() = when {
+        lvl != null -> lvl.spdMul
+        endless -> 1f + min(0.3f, time / 900f)
+        else -> 1f
+    }
+
+    // =====================================================================
+    // goals
+    // =====================================================================
+
+    /** Progress toward the level objective, for the HUD. */
+    fun goalCount(): Int {
+        val l = lvl ?: return 0
+        return when (l.goal) {
+            Goal.SLAY -> min(kills, l.target)
+            Goal.SURVIVE -> min(time.toInt(), l.target)
+            Goal.BIG_COILS -> min(bigCoils, l.target)
+            Goal.ELITES -> min(elitesKilled, l.target)
+            else -> bossesKilled
+        }
+    }
+
+    /** Seconds until the boss of a boss level appears (negative once it has). */
+    fun bossEta(): Float = (lvl?.bossAt ?: -1f) - time
+
+    fun killerName(): String = when (killedBy) {
+        -1 -> ""
+        SRC_SHOT -> "A BULLET"
+        BOSS -> bossName
+        else -> "A ${ENEMY_NAMES[killedBy]}"
+    }
+
+    private fun checkGoal() {
+        val l = lvl ?: return
+        if (victory || dead || demo) return
+        val done = when (l.goal) {
+            Goal.SLAY -> kills >= l.target
+            Goal.SURVIVE -> time >= l.target
+            Goal.BIG_COILS -> bigCoils >= l.target
+            Goal.ELITES -> elitesKilled >= l.target
+            else -> false
+        }
+        if (done) clearLevel()
+    }
+
+    private fun clearLevel() {
+        victory = true
+        victoryT = 0f
+        hpAtClear = (hp / maxHp).coerceIn(0f, 1f)
+        for (o in es) if (o.alive) { o.alive = false; burst(o.x, o.y, ec(o.type), 6, 300f) }
+        boss = null
+        for (s in shots) s.alive = false
+        showBanner("LEVEL COMPLETE!", lvl?.let { goalText(it) } ?: "", GOLD)
+        rings.add(Ring(hx, hy, 700f, GOLD, 0.8f, 26f))
+        audio?.play("win")
+        audio?.musicRate(1f)
+        haptics?.buzz(160, 220)
+    }
 
     // =====================================================================
     // update
@@ -339,13 +449,13 @@ class World(
         bannerT -= dt
         bite = max(0f, bite - dt)
         hurtFlash = max(0f, hurtFlash - dt * 2.5f)
+        backdrop.update(dt, theme, camX, camY, halfW, halfH, t)
         if (freeze > 0f) { freeze -= dt; updateFx(dt * 0.15f); return }
         updateFx(dt)
         if (dead) { deadT += dt; return }
         if (victory) {
             victoryT += dt
             steer(dt)
-            buildEnemyGrid()
             updateGems(dt)
             moveCamera(dt)
             return
@@ -366,6 +476,7 @@ class World(
         updateGems(dt)
         flushSplits()
         moveCamera(dt)
+        checkGoal()
     }
 
     private fun demoSteer(dt: Float) {
@@ -527,7 +638,7 @@ class World(
             if (!inside(e.x, e.y, polyX, polyY, n)) continue
             hits++
             val ex = e.x; val ey = e.y
-            val d = if (e.type == BOSS) e.maxHp * 0.12f + dmg else dmg
+            val d = if (e.type == BOSS) e.maxHp * bossDef.coilPct + dmg else dmg
             if (hurt(e, d, true)) {
                 killed++
                 if (nk < killX.size) { killX[nk] = ex; killY[nk] = ey; nk++ }
@@ -551,7 +662,7 @@ class World(
                 val d2 = dx * dx + dy * dy
                 if (d2 < rr * rr) {
                     val d = sqrt(d2).coerceAtLeast(1f)
-                    if (e.type != BOSS) { e.kx += dx / d * 500f; e.ky += dy / d * 500f }
+                    if (e.type != BOSS && e.type != TOTEM) { e.kx += dx / d * 500f; e.ky += dy / d * 500f }
                     hurt(e, nd, true)
                 }
             }
@@ -586,6 +697,11 @@ class World(
                 else -> null
             }
             if (label != null) text(ccx, ccy + 72f, label, col, 46f, 1.2f)
+            val l = lvl
+            if (l != null && l.goal == Goal.BIG_COILS && killed >= l.coilSize && !victory) {
+                bigCoils++
+                text(ccx, ccy + 132f, "BIG COIL $bigCoils/${l.target}", GOLD, 44f, 1.4f)
+            }
             shake(min(42f, 8f + killed * 0.9f))
             if (killed >= 12) freeze = min(0.13f, 0.04f + killed * 0.002f)
             burst(ccx, ccy, col, min(60, 10 + killed), 500f)
@@ -598,12 +714,12 @@ class World(
     }
 
     private fun chain(nk: Int) {
-        val lvl = ups[Up.CHAIN]
-        val dmg = 20f + 12f * lvl
+        val lvlC = ups[Up.CHAIN]
+        val dmg = 20f + 12f * lvlC
         var zaps = 0
         for (k in 0 until nk) {
             var x = killX[k]; var y = killY[k]
-            for (j in 0 until lvl) {
+            for (j in 0 until lvlC) {
                 var best: Enemy? = null
                 var bd = 250f * 250f
                 for (e in es) {
@@ -640,13 +756,16 @@ class World(
         e.alive = false
         if (e.type == BOSS) { onBossDead(e); return }
         kills++
-        val col = E_COLORS[e.type]
+        val col = ec(e.type)
         burst(e.x, e.y, col, if (e.type == BRUTE || e.elite) 20 else 9, 280f)
         dropGem(e.x, e.y, e.xp)
         if (e.elite) {
+            elitesKilled++
             for (k in 0 until 6) dropGem(e.x + rnd.nextFloat() * 60f - 30f, e.y + rnd.nextFloat() * 60f - 30f, 4)
             dropHeal(e.x, e.y)
-            text(e.x, e.y - 50f, "ELITE DOWN", GOLD, 40f, 1f)
+            val l = lvl
+            val label = if (l != null && l.goal == Goal.ELITES && !victory) "ELITE ${min(elitesKilled, l.target)}/${l.target}" else "ELITE DOWN"
+            text(e.x, e.y - 50f, label, GOLD, 42f, 1.1f)
         } else if (rnd.nextFloat() < 0.006f) dropHeal(e.x, e.y)
         if (e.type == SPLITTER && splitN + 3 <= splitQ.size / 3) {
             for (k in 0 until 3) {
@@ -657,7 +776,30 @@ class World(
                 splitN++
             }
         }
+        if (e.type == BOMBER) blast(e.x, e.y, false, 0f)
         audio?.play("kill", 0.45f, 0.8f + rnd.nextFloat() * 0.5f, 30)
+    }
+
+    /** Bomber explosion: hurts nearby enemies (and the boss), and the player if [hurtsPlayer]. */
+    private fun blast(x: Float, y: Float, hurtsPlayer: Boolean, dmg: Float) {
+        val col = ec(BOMBER)
+        rings.add(Ring(x, y, BLAST_R, col, 0.4f, 22f))
+        burst(x, y, col, 22, 420f)
+        burst(x, y, Color.WHITE, 8, 300f)
+        shake(10f)
+        audio?.play("boom", 0.6f, 1.15f, 60)
+        if (hurtsPlayer && !demo) {
+            val dx = hx - x; val dy = hy - y
+            val rr = BLAST_R + HEAD_R
+            if (dx * dx + dy * dy < rr * rr) damagePlayer(dmg, BOMBER)
+        }
+        val ed = 45f * hpMul()
+        for (o in es) {
+            if (!o.alive) continue
+            val dx = o.x - x; val dy = o.y - y
+            val rr = BLAST_R + o.r
+            if (dx * dx + dy * dy < rr * rr) hurt(o, ed, true)
+        }
     }
 
     private fun flushSplits() {
@@ -695,9 +837,10 @@ class World(
     private fun onBossDead(e: Enemy) {
         bossesKilled++
         boss = null
-        burst(e.x, e.y, E_COLORS[BOSS], 120, 900f)
+        val col = bossDef.color
+        burst(e.x, e.y, col, 120, 900f)
         burst(e.x, e.y, Color.WHITE, 60, 600f)
-        rings.add(Ring(e.x, e.y, 500f, E_COLORS[BOSS], 0.7f, 30f))
+        rings.add(Ring(e.x, e.y, 500f, col, 0.7f, 30f))
         rings.add(Ring(e.x, e.y, 300f, Color.WHITE, 0.5f, 20f))
         shake(45f)
         freeze = 0.18f
@@ -706,16 +849,8 @@ class World(
         audio?.play("boom", 1f, 0.7f)
         audio?.musicRate(1f)
         haptics?.buzz(350, 255)
-        if (e.finalBoss) {
-            victory = true
-            victoryT = 0f
-            for (o in es) if (o.alive) { o.alive = false; burst(o.x, o.y, E_COLORS[o.type], 6, 300f) }
-            for (s in shots) s.alive = false
-            showBanner("VICTORY!", "THE ELDER MAW IS DEAD", GOLD)
-            audio?.play("win")
-        } else {
-            showBanner("BOSS DEFEATED", "+GEMS · +HEALTH", GOLD)
-        }
+        if (e.finalBoss) clearLevel()
+        else showBanner("BOSS DEFEATED", "+GEMS · +HEALTH", GOLD)
     }
 
     private fun shake(a: Float) { shakeAmt = max(shakeAmt, a) }
@@ -787,17 +922,23 @@ class World(
             e.flash = 0f; e.cd = 1f + rnd.nextFloat() * 2f; e.cd2 = 4f; e.cd3 = 2f
             e.bladeCd = 0f; e.venomCd = 0f; e.seed = rnd.nextFloat() * 10f
             e.elite = false; e.asleep = false; e.finalBoss = false
+            e.state = 0; e.tmr = 0f; e.dx = 0f; e.dy = 0f; e.vx = 0f; e.vy = 0f
+            e.dir = rnd.nextFloat() * TAU; e.atk = 0; e.enraged = false
             when (type) {
                 DRONE -> if (mini) setStats(e, 11f, 150f, 5f, 5f, 1) else setStats(e, 16f, 115f, 10f, 8f, 1)
                 RUNNER -> setStats(e, 12f, 215f, 7f, 6f, 1)
                 BRUTE -> setStats(e, 32f, 72f, 70f, 18f, 5)
                 SPITTER -> setStats(e, 18f, 105f, 22f, 8f, 2)
                 SPLITTER -> setStats(e, 24f, 90f, 32f, 10f, 2)
-                else -> setStats(e, 95f, 70f, 3400f, 25f, 0)
+                DASHER -> setStats(e, 20f, 90f, 26f, 14f, 2)
+                BOMBER -> setStats(e, 19f, 105f, 16f, 18f, 2)
+                TOTEM -> setStats(e, 28f, 0f, 80f, 10f, 6)
+                else -> setStats(e, 95f, 70f, 3000f, 25f, 0)
             }
             if (type != BOSS) {
-                e.speed *= 0.9f + rnd.nextFloat() * 0.2f
-                e.hp *= 1f + time / 90f
+                e.speed *= (0.9f + rnd.nextFloat() * 0.2f) * spdMul()
+                e.hp *= if (endless) hpMul() else hpMul() * (1f + time / 150f)
+                e.dmg *= dmgMul()
             }
             e.maxHp = e.hp
             e.alive = true
@@ -807,34 +948,48 @@ class World(
     }
 
     private fun pickType(): Int {
-        val wDrone = 10f
-        val wRunner = if (time > 30f) 3f + time / 60f else 0f
-        val wBrute = if (time > 20f) 1f + time / 100f else 0f
-        val wSpit = if (time > 50f) 1.5f + time / 150f else 0f
-        val wSplit = if (time > 90f) 2f else 0f
-        var r = rnd.nextFloat() * (wDrone + wRunner + wBrute + wSpit + wSplit)
-        r -= wDrone; if (r < 0f) return DRONE
-        r -= wRunner; if (r < 0f) return RUNNER
-        r -= wBrute; if (r < 0f) return BRUTE
-        r -= wSpit; if (r < 0f) return SPITTER
-        return SPLITTER
+        val wts = lvl?.weights ?: rosterFor(themeIdx)
+        val gate = when {
+            lvl?.num == 1 -> 22f
+            lvl != null -> 10f
+            else -> 18f
+        }
+        var total = 0f
+        for (k in 0 until NTYPES) {
+            var wt = if (k == BOSS) 0f else wts[k]
+            if (k >= BRUTE && time < gate) wt = 0f
+            wTmp[k] = wt
+            total += wt
+        }
+        if (total <= 0f) return DRONE
+        var r = rnd.nextFloat() * total
+        for (k in 0 until NTYPES) {
+            r -= wTmp[k]
+            if (r < 0f) return k
+        }
+        return DRONE
+    }
+
+    /** First time the player ever meets a dangerous enemy type, explain it with a banner. */
+    private fun introduce(type: Int) {
+        val st = store ?: return
+        if (demo || type < BRUTE || type == BOSS) return
+        val bit = 1 shl type
+        if ((st.seen and bit) != 0) return
+        st.seen = st.seen or bit
+        showBanner(ENEMY_NAMES[type], ENEMY_TIPS[type], ec(type))
     }
 
     private fun spawnGroup() {
         val type = pickType()
-        if (introBanners && type >= BRUTE && (seenTypes and (1 shl type)) == 0) {
-            seenTypes = seenTypes or (1 shl type)
-            when (type) {
-                BRUTE -> showBanner("BRUTE", "TOO BIG TO EAT · LOOP IT", E_COLORS[BRUTE])
-                SPITTER -> showBanner("SPITTER", "YOUR BODY BLOCKS ITS SHOTS", E_COLORS[SPITTER])
-                SPLITTER -> showBanner("SPLITTER", "POPS INTO MINIS", E_COLORS[SPLITTER])
-            }
-        }
+        introduce(type)
         ringPoint()
         val n = when (type) {
             DRONE -> 2 + rnd.nextInt(3) + (time / 90f).toInt()
             RUNNER -> 2 + rnd.nextInt(3)
-            else -> 1 + if (time > 180f) rnd.nextInt(2) else 0
+            BOMBER -> 1 + rnd.nextInt(2)
+            TOTEM -> 1
+            else -> 1 + if (time > 100f && rnd.nextFloat() < 0.4f) 1 else 0
         }
         repeat(n) { spawn(type, rpx + rnd.nextGaussian().toFloat() * 45f, rpy + rnd.nextGaussian().toFloat() * 45f) }
     }
@@ -846,20 +1001,44 @@ class World(
                 demoSpawn = 0.5f
                 if (aliveCount < 70) {
                     ringPoint()
-                    val type = if (rnd.nextFloat() < 0.75f) DRONE else if (rnd.nextBoolean()) RUNNER else SPLITTER
-                    repeat(3) { spawn(type, rpx + rnd.nextGaussian().toFloat() * 40f, rpy + rnd.nextGaussian().toFloat() * 40f) }
+                    val q = rnd.nextFloat()
+                    val signature = intArrayOf(BRUTE, SPLITTER, DASHER, BOMBER, SPITTER, SPLITTER, DASHER, BRUTE)[themeIdx]
+                    val type = if (q < 0.7f) DRONE else if (q < 0.86f) RUNNER else signature
+                    val n = if (type == DRONE || type == RUNNER) 3 else 1
+                    repeat(n) { spawn(type, rpx + rnd.nextGaussian().toFloat() * 40f, rpy + rnd.nextGaussian().toFloat() * 40f) }
                 }
             }
             return
         }
-        if (nextSwarm < swarmTimes.size && time >= swarmTimes[nextSwarm]) { swarm(); nextSwarm++ }
-        if (!bossWarned && time >= BOSS1_T - 4f) { bossWarned = true; showBanner("BOSS INCOMING", "THE MAW AWAKENS", E_COLORS[BOSS]); audio?.play("horn") }
-        if (!boss1Spawned && time >= BOSS1_T) { boss1Spawned = true; spawnBoss(false) }
-        if (!finalWarned && time >= RUN_TIME - 4f) { finalWarned = true; showBanner("FINAL BOSS", "THE ELDER MAW", E_COLORS[BOSS]); audio?.play("horn") }
-        if (!finalSpawned && time >= RUN_TIME) { finalSpawned = true; spawnBoss(true) }
-        if (time >= eliteT) { eliteT += 40f; spawnElite() }
-
-        var rate = min(5f, 0.45f + time * 0.016f)
+        val l = lvl
+        if (l != null) {
+            if (nextSwarm < l.swarms.size && time >= l.swarms[nextSwarm]) { swarm(); nextSwarm++ }
+            if (l.bossAt > 0f) {
+                if (!bossWarned && time >= l.bossAt - 4f) { bossWarned = true; warnBoss(theme.boss) }
+                if (!bossSpawned && time >= l.bossAt) { bossSpawned = true; spawnBoss(theme.boss, true) }
+            }
+            if (time >= eliteT) { eliteT += l.eliteEvery; spawnElite() }
+        } else if (endless) {
+            val ti = (time / ENDLESS_THEME_T).toInt() % THEMES.size
+            if (ti != themeIdx) {
+                themeIdx = ti
+                showBanner(theme.name, theme.tagline, theme.accent)
+                audio?.setTheme(ti)
+            }
+            if (time >= nextEndlessSwarm) { nextEndlessSwarm += 75f; swarm() }
+            if (!bossWarned && boss == null && time >= nextEndlessBoss - 4f) { bossWarned = true; warnBoss(theme.boss) }
+            if (time >= nextEndlessBoss) {
+                if (boss == null) spawnBoss(theme.boss, false)
+                nextEndlessBoss += ENDLESS_BOSS_T
+                bossWarned = false
+            }
+            if (time >= eliteT) { eliteT += 35f; spawnElite() }
+        }
+        var rate = when {
+            l != null -> min(l.rateMax, l.rate0 + time * l.rateK)
+            endless -> min(6f, 0.6f + time * 0.012f)
+            else -> 0f
+        }
         if (boss?.alive == true) rate *= 0.45f
         if (tutorial && time < 4f) rate = 0f
         spawnAcc += rate * dt
@@ -869,37 +1048,53 @@ class World(
         }
     }
 
+    private fun warnBoss(def: BossDef) {
+        showBanner("BOSS INCOMING", def.name, def.color)
+        audio?.play("horn")
+    }
+
     private fun swarm() {
-        val n = 26 + (time / 8f).toInt()
+        val n = min(64, 22 + (time / 8f).toInt() + (lvl?.world ?: 0) * 2)
         val rr = 560f
+        val mixed = if (lvl != null) lvl.world >= 1 else time > 150f
         for (k in 0 until n) {
             val a = k * TAU / n
-            spawn(if (time > 150f && k % 3 == 0) RUNNER else DRONE, hx + cos(a) * rr, hy + sin(a) * rr)
+            spawn(if (mixed && k % 3 == 0) RUNNER else DRONE, hx + cos(a) * rr, hy + sin(a) * rr)
         }
-        showBanner("SWARM!", "COIL THEM UP", E_COLORS[DRONE])
+        showBanner("SWARM!", "COIL THEM UP", ec(DRONE))
         audio?.play("horn", 0.6f, 1.4f)
     }
 
     private fun spawnElite() {
         ringPoint()
-        val e = spawn(BRUTE, rpx, rpy) ?: return
-        if (introBanners && (seenTypes and (1 shl 8)) == 0) {
-            seenTypes = seenTypes or (1 shl 8)
+        val wts = lvl?.weights ?: rosterFor(themeIdx)
+        var type = BRUTE
+        if (rnd.nextFloat() < 0.45f) {
+            val o = intArrayOf(SPLITTER, DASHER, SPITTER)[rnd.nextInt(3)]
+            if (wts[o] > 0f) type = o
+        }
+        val e = spawn(type, rpx, rpy) ?: return
+        val st = store
+        if (st != null && !demo && (st.seen and ELITE_BIT) == 0) {
+            st.seen = st.seen or ELITE_BIT
             showBanner("ELITE", "GOLD RING · DROPS TREASURE", GOLD)
         }
         e.elite = true
-        e.r = 40f
-        e.hp *= 3f; e.maxHp = e.hp
+        e.r *= 1.3f
+        e.hp *= 2.2f; e.maxHp = e.hp
         e.xp = 10
     }
 
-    private fun spawnBoss(final: Boolean) {
+    private fun spawnBoss(def: BossDef, final: Boolean) {
         ringPoint()
         val e = spawn(BOSS, rpx, rpy) ?: return
         e.finalBoss = final
-        if (final) { e.r = 120f; e.hp = 7500f; e.maxHp = 7500f; e.speed = 80f; e.dmg = 30f }
+        val hpv = def.hp * (if (endless) 1f + time / 300f else 1f)
+        e.r = def.r; e.hp = hpv; e.maxHp = hpv; e.speed = def.speed; e.dmg = def.dmg * dmgMul()
+        e.cd = 2.2f
         boss = e
-        bossName = if (final) "ELDER MAW" else "THE MAW"
+        bossDef = def
+        bossName = def.name
         audio?.musicRate(1.06f)
         shake(20f)
     }
@@ -917,6 +1112,7 @@ class World(
     private fun relocate(e: Enemy) {
         ringPoint()
         e.x = rpx; e.y = rpy; e.kx = 0f; e.ky = 0f
+        if (e.type == DASHER || e.type == BOMBER) e.state = 0
     }
 
     // ------------------------- enemies -------------------------
@@ -926,6 +1122,7 @@ class World(
         var count = 0
         val farR = sqrt(halfW * halfW + halfH * halfH) + 650f
         val farR2 = farR * farR
+        val dm = dmgMul()
         for (i in 0 until MAXE) {
             val e = es[i]
             if (!e.alive) continue
@@ -950,11 +1147,36 @@ class World(
                         e.cd -= dt
                         if (e.cd <= 0f && d < 760f) {
                             e.cd = 2.6f
-                            enemyShot(e.x, e.y, nx * 300f, ny * 300f, 10f, 9f)
+                            enemyShot(e.x, e.y, nx * 300f, ny * 300f, 10f * dm, 9f)
                             e.flash = 0.08f
                         }
                     }
-                    BOSS -> { bossAI(e, dt, nx, ny); vx = nx * e.speed; vy = ny * e.speed }
+                    DASHER -> { dasherAI(e, dt, nx, ny, d); vx = e.vx; vy = e.vy }
+                    BOMBER -> {
+                        if (e.state == 0) {
+                            vx = nx * e.speed; vy = ny * e.speed
+                            if (d < 150f) { e.state = 1; e.tmr = 0.85f; audio?.play("select", 0.5f, 0.6f, 120) }
+                        } else {
+                            vx = nx * e.speed * 0.35f; vy = ny * e.speed * 0.35f
+                            e.tmr -= dt
+                            if (e.tmr <= 0f) { e.alive = false; blast(e.x, e.y, true, e.dmg); continue }
+                        }
+                    }
+                    TOTEM -> {
+                        e.kx = 0f; e.ky = 0f
+                        if (d < 720f) {
+                            e.cd -= dt
+                            e.dir += dt * 1.1f
+                            if (e.cd <= 0f) {
+                                e.cd = 0.34f
+                                for (q in 0..1) {
+                                    val a = e.dir + q * PIF
+                                    enemyShot(e.x + cos(a) * e.r, e.y + sin(a) * e.r, cos(a) * 200f, sin(a) * 200f, 9f * dm, 9f)
+                                }
+                            }
+                        }
+                    }
+                    BOSS -> { bossAI(e, dt, nx, ny); vx = e.vx; vy = e.vy }
                     else -> { vx = nx * e.speed; vy = ny * e.speed }
                 }
             } else {
@@ -965,7 +1187,7 @@ class World(
             if (!isBoss) {
                 val fx = e.x - camX; val fy = e.y - camY
                 if (fx * fx + fy * fy > farR2) { relocate(e); continue }
-                separate(e, i)
+                if (e.type != TOTEM) separate(e, i)
                 bodyPush(e)
                 if (!e.alive) continue
             }
@@ -982,14 +1204,41 @@ class World(
                     audio?.play("kill", 0.6f, 1.35f, 40)
                     continue
                 }
+                if (e.type == BOMBER) { e.alive = false; blast(e.x, e.y, true, e.dmg); continue }
                 damagePlayer(e.dmg, e.type)
-                if (!isBoss) {
+                if (e.type == DASHER && e.state == 2) { e.state = 3; e.tmr = 0.8f }
+                if (!isBoss && e.type != TOTEM) {
                     val hd = sqrt(hdx * hdx + hdy * hdy).coerceAtLeast(1f)
                     e.kx += hdx / hd * 420f; e.ky += hdy / hd * 420f
                 }
             }
         }
         aliveCount = count
+    }
+
+    private fun dasherAI(e: Enemy, dt: Float, nx: Float, ny: Float, d: Float) {
+        when (e.state) {
+            0 -> {
+                e.vx = nx * e.speed; e.vy = ny * e.speed
+                e.cd -= dt
+                if (e.cd <= 0f && d < 520f) { e.state = 1; e.tmr = 0.7f; e.dx = nx; e.dy = ny }
+            }
+            1 -> {
+                e.vx = 0f; e.vy = 0f
+                e.tmr -= dt
+                if (e.tmr <= 0f) { e.state = 2; e.tmr = 0.55f }
+            }
+            2 -> {
+                e.vx = e.dx * 820f; e.vy = e.dy * 820f
+                e.tmr -= dt
+                if (e.tmr <= 0f) { e.state = 0; e.cd = 2.2f + rnd.nextFloat() * 1.3f }
+            }
+            else -> {
+                e.vx = 0f; e.vy = 0f
+                e.tmr -= dt
+                if (e.tmr <= 0f) { e.state = 0; e.cd = 1.4f }
+            }
+        }
     }
 
     private fun separate(e: Enemy, idx: Int) {
@@ -1030,6 +1279,15 @@ class World(
                 touched = true
             }
         }
+        if (touched && e.type == DASHER && e.state == 2) {
+            // a dash into your body stuns the dasher
+            e.state = 3; e.tmr = 1.1f
+            burst(e.x, e.y, Color.WHITE, 8, 260f)
+            text(e.x, e.y - e.r - 10f, "BLOCKED!", Color.WHITE, 30f, 0.7f)
+            audio?.play("hit", 0.7f, 0.6f, 60)
+            hurt(e, 6f * hpMul(), true)
+            if (!e.alive) return
+        }
         if (touched && venom > 0 && e.venomCd <= 0f) {
             e.venomCd = 0.25f
             hurt(e, (4f + 4f * venom) * (1f + 0.6f * (venom - 1)) * 0.5f, true)
@@ -1037,31 +1295,110 @@ class World(
         }
     }
 
+    // ------------------------- bosses -------------------------
+
     private fun bossAI(e: Enemy, dt: Float, nx: Float, ny: Float) {
-        e.cd -= dt; e.cd2 -= dt; e.cd3 -= dt; e.seed += dt
-        if (e.cd <= 0f) {
-            e.cd = if (e.finalBoss) 2.4f else 3.1f
-            val n = if (e.finalBoss) 22 else 14
-            val off = e.seed * 0.9f
-            for (k in 0 until n) {
-                val a = off + k * TAU / n
-                enemyShot(e.x + cos(a) * e.r * 0.8f, e.y + sin(a) * e.r * 0.8f, cos(a) * 230f, sin(a) * 230f, 12f, 11f)
-            }
-            audio?.play("boom", 0.35f, 1.6f)
+        val def = bossDef
+        if (!e.enraged && e.hp < e.maxHp * 0.5f) {
+            e.enraged = true
+            text(e.x, e.y - e.r - 60f, "ENRAGED!", def.color, 56f, 1.3f)
+            shake(22f)
+            audio?.play("horn", 0.7f, 1.25f)
         }
-        if (e.cd2 <= 0f) {
-            e.cd2 = if (e.finalBoss) 5f else 6.5f
-            for (k in 0 until 6) {
-                val a = k * TAU / 6 + e.seed
-                spawn(if (e.finalBoss && k % 2 == 0) RUNNER else DRONE, e.x + cos(a) * (e.r + 40f), e.y + sin(a) * (e.r + 40f))
+        val k = if (e.enraged) 0.7f else 1f
+        val dm = dmgMul()
+        e.seed += dt
+        when (e.state) {
+            0 -> {
+                e.vx = nx * e.speed; e.vy = ny * e.speed
+                e.cd -= dt
+                if (e.cd <= 0f) bossAttack(e, nx, ny, k, dm)
+            }
+            1 -> { // spiral
+                e.vx = nx * e.speed * 0.3f; e.vy = ny * e.speed * 0.3f
+                e.tmr -= dt; e.cd2 -= dt
+                e.dir += dt * (if (e.enraged) 2.6f else 2f)
+                if (e.cd2 <= 0f) {
+                    e.cd2 = if (e.enraged) 0.07f else 0.095f
+                    val arms = if (e.enraged) 4 else 3
+                    for (a in 0 until arms) {
+                        val an = e.dir + a * TAU / arms
+                        enemyShot(e.x + cos(an) * e.r * 0.7f, e.y + sin(an) * e.r * 0.7f, cos(an) * 210f, sin(an) * 210f, 10f * dm, 10f)
+                    }
+                }
+                if (e.tmr <= 0f) { e.state = 0; e.cd = 2.4f * k }
+            }
+            2 -> { // dash wind-up
+                e.vx = 0f; e.vy = 0f
+                e.tmr -= dt
+                if (e.tmr <= 0f) { e.state = 3; e.tmr = 0.8f; audio?.play("boom", 0.5f, 1.5f) }
+            }
+            3 -> { // dashing
+                e.vx = e.dx * 680f; e.vy = e.dy * 680f
+                e.tmr -= dt
+                if (rnd.nextFloat() < 0.5f) burst(e.x, e.y, def.color, 2, 160f)
+                if (e.tmr <= 0f) { e.state = 0; e.cd = 2f * k }
+            }
+            else -> { // teleporting
+                e.vx = 0f; e.vy = 0f
+                e.tmr -= dt
+                if (e.tmr <= 0f) {
+                    burst(e.x, e.y, def.color, 30, 500f)
+                    e.x = e.dx; e.y = e.dy
+                    burst(e.x, e.y, Color.WHITE, 30, 500f)
+                    rings.add(Ring(e.x, e.y, e.r * 2.2f, def.color, 0.4f, 20f))
+                    radial(e, 12, 250f, dm)
+                    e.state = 0; e.cd = 1.6f * k
+                    shake(14f)
+                }
             }
         }
-        if (e.finalBoss && e.cd3 <= 0f) {
-            e.cd3 = 2.2f
-            val base = atan2(ny, nx)
-            for (k in -1..1) {
-                val a = base + k * 0.22f
-                enemyShot(e.x, e.y, cos(a) * 320f, sin(a) * 320f, 14f, 10f)
+    }
+
+    private fun radial(e: Enemy, n: Int, sp: Float, dm: Float) {
+        val off = e.seed * 0.9f
+        for (q in 0 until n) {
+            val a = off + q * TAU / n
+            enemyShot(e.x + cos(a) * e.r * 0.8f, e.y + sin(a) * e.r * 0.8f, cos(a) * sp, sin(a) * sp, 11f * dm, 11f)
+        }
+    }
+
+    private fun bossAttack(e: Enemy, nx: Float, ny: Float, k: Float, dm: Float) {
+        val def = bossDef
+        val atk = def.attacks[e.atk % def.attacks.size]
+        e.atk++
+        when (atk) {
+            Atk.RADIAL -> {
+                val n = ((14 + 2 * themeIdx) * (if (e.enraged) 1.3f else 1f)).toInt()
+                radial(e, n, 230f, dm)
+                audio?.play("boom", 0.35f, 1.6f)
+                e.cd = 2.6f * k
+            }
+            Atk.AIMED -> {
+                val base = atan2(ny, nx)
+                val n = if (e.enraged) 7 else 5
+                for (q in 0 until n) {
+                    val a = base + (q - (n - 1) / 2f) * 0.16f
+                    enemyShot(e.x + cos(a) * e.r, e.y + sin(a) * e.r, cos(a) * 330f, sin(a) * 330f, 12f * dm, 10f)
+                }
+                audio?.play("shot", 0.6f, 0.6f)
+                e.cd = 2f * k
+            }
+            Atk.SPIRAL -> { e.state = 1; e.tmr = 2.6f; e.cd2 = 0f }
+            Atk.SUMMON -> {
+                val n = if (e.enraged) 8 else 6
+                for (q in 0 until n) {
+                    val a = q * TAU / n + e.seed
+                    spawn(def.minion, e.x + cos(a) * (e.r + 40f), e.y + sin(a) * (e.r + 40f))
+                }
+                rings.add(Ring(e.x, e.y, e.r + 60f, def.color, 0.4f, 14f))
+                e.cd = 2.8f * k
+            }
+            Atk.DASH -> { e.state = 2; e.tmr = 0.85f; e.dx = nx; e.dy = ny }
+            else -> {
+                val a = rnd.nextFloat() * TAU
+                e.dx = hx + cos(a) * 430f; e.dy = hy + sin(a) * 430f
+                e.state = 4; e.tmr = 0.9f
             }
         }
     }
@@ -1129,7 +1466,7 @@ class World(
                         val rr = e.r + 16f
                         if (ddx * ddx + ddy * ddy < rr * rr) {
                             e.bladeCd = 0.3f
-                            if (e.type != BOSS) { e.kx += ddx * 5f; e.ky += ddy * 5f }
+                            if (e.type != BOSS && e.type != TOTEM) { e.kx += ddx * 5f; e.ky += ddy * 5f }
                             hurt(e, dmg)
                             audio?.play("hit", 0.3f, 1f + rnd.nextFloat() * 0.3f, 50)
                         }
@@ -1205,7 +1542,7 @@ class World(
                 val h = hit
                 if (h != null) {
                     s.alive = false
-                    if (h.type != BOSS) { h.kx += s.vx * 0.12f; h.ky += s.vy * 0.12f }
+                    if (h.type != BOSS && h.type != TOTEM) { h.kx += s.vx * 0.12f; h.ky += s.vy * 0.12f }
                     hurt(h, s.dmg)
                     burst(s.x, s.y, Up.COLORS[Up.SPARK], 3, 120f)
                 }
@@ -1287,7 +1624,7 @@ class World(
             audio?.play("power", 0.7f)
             return
         }
-        if (demo) return
+        if (demo || victory) return
         xp += g.v * pXp
         length = min(MAX_LEN, length + g.v * 6f * (1f + 0.3f * ups[Up.GROWTH]))
         gemStreak = if (gemStreakT > 0f) gemStreak + 1 else 0
@@ -1367,12 +1704,14 @@ class World(
         c.translate(w / 2f, h / 2f)
         c.scale(u, u)
         c.translate(-camX + shX, -camY + shY)
-        drawGrid(c)
+        backdrop.draw(c, theme, camX, camY, halfW, halfH, t)
+        backdrop.drawAmbient(c, theme, t)
         drawZones(c)
         drawFlashes(c)
         drawGems(c)
         drawMines(c)
         drawTutorial(c)
+        drawWarnings(c)
         if (!dead) drawBody(c)
         drawEnemies(c)
         drawShots(c)
@@ -1382,27 +1721,6 @@ class World(
         drawParticles(c)
         drawTexts(c)
         c.restore()
-    }
-
-    private fun drawGrid(c: Canvas) {
-        val g = 125f
-        val l = camX - halfW - g; val r = camX + halfW + g
-        val tp = camY - halfH - g; val b = camY + halfH + g
-        stroke.strokeWidth = 2f
-        var x = floor(l / g) * g
-        while (x < r) {
-            val major = Math.floorMod(Math.round(x / g), 4) == 0
-            stroke.color = if (major) 0x267F8CFF else 0x127F8CFF
-            c.drawLine(x, tp, x, b, stroke)
-            x += g
-        }
-        var y = floor(tp / g) * g
-        while (y < b) {
-            val major = Math.floorMod(Math.round(y / g), 4) == 0
-            stroke.color = if (major) 0x267F8CFF else 0x127F8CFF
-            c.drawLine(l, y, r, y, stroke)
-            y += g
-        }
     }
 
     private fun polyPath(xs: FloatArray, ys: FloatArray, n: Int) {
@@ -1494,6 +1812,39 @@ class World(
         drawWorldText(c, "LOOP AROUND THEM!", cx0, cy0 - rr - 34f, 44f, Color.WHITE, 255)
     }
 
+    /** Telegraphs: dasher lanes, bomber blast radius, boss charges and teleports. */
+    private fun drawWarnings(c: Canvas) {
+        val blink = (t * 10f).toInt() % 2 == 0
+        for (e in es) {
+            if (!e.alive) continue
+            when {
+                e.type == DASHER && e.state == 1 -> {
+                    stroke.strokeWidth = e.r * 1.6f
+                    stroke.color = withAlpha(ec(DASHER), if (blink) 80 else 40)
+                    c.drawLine(e.x, e.y, e.x + e.dx * 470f, e.y + e.dy * 470f, stroke)
+                }
+                e.type == BOMBER && e.state == 1 -> {
+                    fill.color = withAlpha(ec(BOMBER), 30)
+                    c.drawCircle(e.x, e.y, BLAST_R, fill)
+                    stroke.strokeWidth = 5f
+                    stroke.color = withAlpha(ec(BOMBER), if (blink) 210 else 90)
+                    c.drawCircle(e.x, e.y, BLAST_R, stroke)
+                }
+                e.type == BOSS && e.state == 2 -> {
+                    stroke.strokeWidth = e.r * 2f
+                    stroke.color = withAlpha(bossDef.color, if (blink) 64 else 30)
+                    c.drawLine(e.x, e.y, e.x + e.dx * 560f, e.y + e.dy * 560f, stroke)
+                }
+                e.type == BOSS && e.state == 4 -> {
+                    stroke.strokeWidth = 8f
+                    stroke.color = withAlpha(bossDef.color, if (blink) 220 else 100)
+                    c.drawCircle(e.dx, e.dy, e.r, stroke)
+                    drawWorldText(c, "!", e.dx, e.dy + 32f, 96f, bossDef.color, 255)
+                }
+            }
+        }
+    }
+
     private fun drawBody(c: Canvas) {
         val nb = bodyCount()
         if (nb < 2) return
@@ -1568,38 +1919,69 @@ class World(
     private fun drawEnemies(c: Canvas) {
         for (e in es) {
             if (!e.alive || !visible(e.x, e.y, e.r * 1.6f)) continue
-            val base = E_COLORS[e.type]
+            if (e.type == BOSS) { drawBoss(c, e); continue }
+            val base = ec(e.type)
             val col = if (e.flash > 0f) Color.WHITE else base
-            if (e.type == BOSS) { drawBoss(c, e, col); continue }
             fill.color = withAlpha(base, 46)
             c.drawCircle(e.x, e.y, e.r * 1.7f, fill)
-            if (e.type == DRONE) {
-                fill.color = col
-                c.drawCircle(e.x, e.y, e.r, fill)
-                fill.color = 0xFF1A0610.toInt()
-                c.drawCircle(e.x, e.y, e.r * 0.42f, fill)
-            } else {
-                val p = when (e.type) { RUNNER -> triPath; BRUTE -> sqPath; SPITTER -> diaPath; else -> hexPath }
-                val rot = when (e.type) {
-                    RUNNER -> atan2(hy - e.y, hx - e.x) * 57.29578f
-                    BRUTE -> t * 40f + e.seed * 50f
-                    SPLITTER -> -t * 60f + e.seed * 30f
-                    else -> 0f
+            when (e.type) {
+                DRONE -> {
+                    fill.color = col
+                    c.drawCircle(e.x, e.y, e.r, fill)
+                    fill.color = 0xFF1A0610.toInt()
+                    c.drawCircle(e.x, e.y, e.r * 0.42f, fill)
                 }
-                c.save(); c.translate(e.x, e.y); c.rotate(rot); c.scale(e.r, e.r)
-                fill.color = col
-                c.drawPath(p, fill)
-                c.scale(0.45f, 0.45f)
-                fill.color = 0xFF14060E.toInt()
-                c.drawPath(p, fill)
-                c.restore()
+                BOMBER -> {
+                    val armed = e.state == 1
+                    val bc = if (armed && (t * 12f).toInt() % 2 == 0) Color.WHITE else col
+                    c.save(); c.translate(e.x, e.y); c.rotate(t * 90f + e.seed * 40f); c.scale(e.r, e.r)
+                    fill.color = bc
+                    for (k in 0 until 6) { c.drawPath(spikePath, fill); c.rotate(60f) }
+                    c.restore()
+                    fill.color = bc
+                    c.drawCircle(e.x, e.y, e.r * 0.85f, fill)
+                    fill.color = 0xFF1A0A04.toInt()
+                    c.drawCircle(e.x, e.y, e.r * 0.42f, fill)
+                    fill.color = if (armed) 0xFFFF3B3B.toInt() else base
+                    c.drawCircle(e.x, e.y, e.r * 0.2f, fill)
+                }
+                TOTEM -> {
+                    c.save(); c.translate(e.x, e.y); c.rotate(e.dir * 57.29578f); c.scale(e.r, e.r)
+                    fill.color = col
+                    c.drawRect(-1.3f, -0.24f, 1.3f, 0.24f, fill)
+                    c.drawPath(sqPath, fill)
+                    c.rotate(45f); c.scale(0.62f, 0.62f)
+                    fill.color = 0xFF0C0A14.toInt()
+                    c.drawPath(sqPath, fill)
+                    c.restore()
+                    fill.color = col
+                    c.drawCircle(e.x, e.y, e.r * 0.26f, fill)
+                }
+                else -> {
+                    val p = when (e.type) { RUNNER -> triPath; BRUTE -> sqPath; SPITTER -> diaPath; DASHER -> chevPath; else -> hexPath }
+                    val rot = when (e.type) {
+                        RUNNER -> atan2(hy - e.y, hx - e.x) * 57.29578f
+                        DASHER -> (if (e.state == 1 || e.state == 2) atan2(e.dy, e.dx) else atan2(hy - e.y, hx - e.x)) * 57.29578f
+                        BRUTE -> t * 40f + e.seed * 50f
+                        SPLITTER -> -t * 60f + e.seed * 30f
+                        else -> 0f
+                    }
+                    val jit = if (e.type == DASHER && e.state == 1) sin(t * 90f) * 4f else 0f
+                    c.save(); c.translate(e.x + jit, e.y); c.rotate(rot); c.scale(e.r, e.r)
+                    fill.color = if (e.type == DASHER && e.state == 3) lerpColor(col, Color.GRAY, 0.5f) else col
+                    c.drawPath(p, fill)
+                    c.scale(0.45f, 0.45f)
+                    fill.color = 0xFF14060E.toInt()
+                    c.drawPath(p, fill)
+                    c.restore()
+                }
             }
             if (e.elite) {
                 stroke.strokeWidth = 6f; stroke.color = GOLD
                 c.drawCircle(e.x, e.y, e.r * 1.4f, stroke)
             }
             if (e.asleep) drawWorldText(c, "z", e.x + e.r, e.y - e.r - 4f + sin(t * 3f + e.seed) * 4f, 22f, Color.WHITE, 180)
-            if ((e.type == BRUTE || e.elite) && e.hp < e.maxHp) {
+            if ((e.type == BRUTE || e.type == TOTEM || e.elite) && e.hp < e.maxHp) {
                 val bw = e.r * 2f
                 fill.color = 0x80000000.toInt()
                 c.drawRect(e.x - bw / 2, e.y - e.r - 18f, e.x + bw / 2, e.y - e.r - 12f, fill)
@@ -1609,23 +1991,21 @@ class World(
         }
     }
 
-    private fun drawBoss(c: Canvas, e: Enemy, col: Int) {
-        glow(c, e.x, e.y, e.r * 2.5f, E_COLORS[BOSS], 160)
-        c.save(); c.translate(e.x, e.y); c.rotate(t * 35f); c.scale(e.r, e.r)
-        fill.color = col
-        for (k in 0 until 10) { c.drawPath(spikePath, fill); c.rotate(36f) }
-        c.restore()
-        fill.color = col
-        c.drawCircle(e.x, e.y, e.r, fill)
-        fill.color = 0xFF16040A.toInt()
-        c.drawCircle(e.x, e.y, e.r * 0.74f, fill)
+    private fun drawBoss(c: Canvas, e: Enemy) {
+        val def = bossDef
+        val col = if (e.flash > 0f) Color.WHITE else def.color
+        val fading = e.state == 4
+        if (fading) {
+            rect.set(e.x - e.r * 3f, e.y - e.r * 3f, e.x + e.r * 3f, e.y + e.r * 3f)
+            c.saveLayerAlpha(rect, (255 * (e.tmr / 0.9f)).toInt().coerceIn(30, 255))
+        }
+        val gcol = if (e.enraged) lerpColor(def.color, 0xFFFF2020.toInt(), 0.5f + 0.5f * sin(t * 8f)) else def.color
+        glow(c, e.x, e.y, e.r * 2.5f, gcol, 160)
         val dx = hx - e.x; val dy = hy - e.y
         val d = sqrt(dx * dx + dy * dy).coerceAtLeast(1f)
-        fill.color = 0xFFFFE6EA.toInt()
-        c.drawCircle(e.x + dx / d * e.r * 0.12f, e.y + dy / d * e.r * 0.12f, e.r * 0.38f, fill)
-        fill.color = E_COLORS[BOSS]
-        c.drawCircle(e.x + dx / d * e.r * 0.3f, e.y + dy / d * e.r * 0.3f, e.r * 0.17f, fill)
-        rect.set(e.x - e.r * 1.5f, e.y - e.r * 1.5f, e.x + e.r * 1.5f, e.y + e.r * 1.5f)
+        drawBossBody(c, def, e.x, e.y, e.r, col, dx / d, dy / d, t)
+        if (fading) c.restore()
+        rect.set(e.x - e.r * 1.6f, e.y - e.r * 1.6f, e.x + e.r * 1.6f, e.y + e.r * 1.6f)
         stroke.strokeWidth = 9f
         stroke.color = 0x40FFFFFF
         c.drawArc(rect, -90f, 360f, false, stroke)
@@ -1633,13 +2013,170 @@ class World(
         c.drawArc(rect, -90f, 360f * (e.hp / e.maxHp), false, stroke)
     }
 
+    /** Draws a boss at an arbitrary place (also used for portraits on the map and briefing). */
+    fun drawBossBody(c: Canvas, def: BossDef, x: Float, y: Float, r: Float, col: Int, lx: Float, ly: Float, tt: Float) {
+        val base = def.color
+        when (def.shape) {
+            BossShape.HIVE -> {
+                c.save(); c.translate(x, y); c.rotate(tt * 10f); c.scale(r * 1.1f, r * 1.1f)
+                fill.color = col; c.drawPath(hexPath, fill)
+                c.scale(0.84f, 0.84f); fill.color = 0xFF0B1404.toInt(); c.drawPath(hexPath, fill)
+                c.restore()
+                for (k in 0 until 7) {
+                    val a = k * TAU / 6f + PIF / 6f
+                    val ox = if (k == 6) 0f else cos(a) * r * 0.5f
+                    val oy = if (k == 6) 0f else sin(a) * r * 0.5f
+                    fill.color = withAlpha(base, (130 + 110 * sin(tt * 3f + k)).toInt())
+                    c.save(); c.translate(x + ox, y + oy); c.rotate(30f); c.scale(r * 0.24f, r * 0.24f)
+                    c.drawPath(hexPath, fill)
+                    c.restore()
+                }
+                eye(c, x + lx * r * 0.06f, y + ly * r * 0.06f, r * 0.22f, lx, ly, base)
+            }
+            BossShape.CRYSTAL -> {
+                for (k in 0 until 6) {
+                    val a = tt * 1.3f + k * TAU / 6f
+                    c.save(); c.translate(x + cos(a) * r * 1.45f, y + sin(a) * r * 1.45f); c.rotate(a * 57.29578f + 90f)
+                    c.scale(r * 0.2f, r * 0.32f)
+                    fill.color = withAlpha(col, 225); c.drawPath(diaPath, fill)
+                    c.restore()
+                }
+                c.save(); c.translate(x, y); c.rotate(sin(tt * 0.8f) * 12f); c.scale(r * 0.92f, r * 1.2f)
+                fill.color = col; c.drawPath(diaPath, fill)
+                c.scale(0.62f, 0.62f); fill.color = 0xFF06142A.toInt(); c.drawPath(diaPath, fill)
+                c.restore()
+                eye(c, x + lx * r * 0.08f, y + ly * r * 0.08f, r * 0.26f, lx, ly, base)
+            }
+            BossShape.FLAME -> {
+                for (layer in 0..2) {
+                    val sc = when (layer) { 0 -> 1f; 1 -> 0.72f; else -> 0.44f }
+                    fill.color = when (layer) { 0 -> col; 1 -> lerpColor(base, 0xFFFFC14D.toInt(), 0.6f); else -> 0xFFFFF3C4.toInt() }
+                    path.reset()
+                    val nPts = 28
+                    for (k in 0..nPts) {
+                        val a = k * TAU / nPts
+                        var rr = r * sc * (1f + 0.16f * sin(5 * a + tt * 7f + layer) + 0.09f * sin(9 * a - tt * 11f))
+                        val up = -sin(a)
+                        if (up > 0f) rr *= 1f + 0.45f * up * up
+                        val px = x + cos(a) * rr
+                        val py = y + sin(a) * rr - r * 0.1f
+                        if (k == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    path.close()
+                    c.drawPath(path, fill)
+                }
+                fill.color = 0xFF2A0800.toInt()
+                for (s in -1..1 step 2) {
+                    c.save(); c.translate(x + s * r * 0.3f + lx * r * 0.08f, y + r * 0.05f + ly * r * 0.08f); c.rotate(s * 18f)
+                    rect.set(-r * 0.17f, -r * 0.07f, r * 0.17f, r * 0.07f)
+                    c.drawOval(rect, fill)
+                    c.restore()
+                }
+            }
+            BossShape.SQUID -> {
+                for (k in 0 until 8) {
+                    val a0 = k * TAU / 8f + tt * 0.25f
+                    var px = x + cos(a0) * r * 0.75f; var py = y + sin(a0) * r * 0.75f
+                    for (j in 1..7) {
+                        val f = j / 7f
+                        val rr = r * (0.75f + 1.35f * f)
+                        val a = a0 + sin(tt * 3.2f + j * 0.7f + k * 1.3f) * 0.35f * f
+                        val nx = x + cos(a) * rr; val ny = y + sin(a) * rr
+                        stroke.strokeWidth = r * 0.26f * (1f - 0.8f * f)
+                        stroke.color = col
+                        c.drawLine(px, py, nx, ny, stroke)
+                        px = nx; py = ny
+                    }
+                }
+                fill.color = col; c.drawCircle(x, y, r * 0.95f, fill)
+                fill.color = withAlpha(lerpColor(base, Color.WHITE, 0.45f), 160)
+                for (k in 0 until 5) {
+                    val a = k * TAU / 5f + 0.4f
+                    c.drawCircle(x + cos(a) * r * 0.62f, y + sin(a) * r * 0.62f, r * 0.1f, fill)
+                }
+                eye(c, x + lx * r * 0.08f, y + ly * r * 0.08f, r * 0.36f, lx, ly, base)
+            }
+            BossShape.SUN -> {
+                c.save(); c.translate(x, y); c.rotate(tt * 22f); c.scale(r, r)
+                fill.color = col
+                for (k in 0 until 12) { c.drawPath(rayPath, fill); c.rotate(30f) }
+                c.restore()
+                c.save(); c.translate(x, y); c.rotate(15f - tt * 30f); c.scale(r, r)
+                fill.color = withAlpha(lerpColor(base, Color.WHITE, 0.4f), 230)
+                for (k in 0 until 12) { c.drawPath(spikePath, fill); c.rotate(30f) }
+                c.restore()
+                fill.color = col; c.drawCircle(x, y, r, fill)
+                stroke.strokeWidth = r * 0.07f; stroke.color = 0x70000000
+                c.drawCircle(x, y, r * 0.8f, stroke)
+                fill.color = 0xFF1A1004.toInt(); c.drawCircle(x, y, r * 0.66f, fill)
+                eye(c, x + lx * r * 0.1f, y + ly * r * 0.1f, r * 0.34f, lx, ly, base)
+            }
+            BossShape.STAR -> {
+                for (k in 0 until 3) {
+                    val a = tt * 1.6f + k * TAU / 3f
+                    val mx = x + cos(a) * r * 1.8f; val my = y + sin(a) * r * 1.8f
+                    glow(c, mx, my, r * 0.5f, base, 140)
+                    fill.color = lerpColor(base, Color.WHITE, 0.5f)
+                    c.drawCircle(mx, my, r * 0.17f, fill)
+                }
+                c.save(); c.translate(x, y); c.rotate(tt * 30f); c.scale(r * 1.35f, r * 1.35f)
+                fill.color = col; c.drawPath(starPath, fill)
+                c.scale(0.58f, 0.58f); fill.color = 0xFF0E0620.toInt(); c.drawPath(starPath, fill)
+                c.restore()
+                eye(c, x + lx * r * 0.06f, y + ly * r * 0.06f, r * 0.24f, lx, ly, base)
+            }
+            BossShape.GLITCH -> {
+                val tick = (tt * 12f).toInt()
+                val jx = (Math.floorMod(tick * 37, 7) - 3) * 3f
+                for (layer in 0..2) {
+                    val off = when (layer) { 0 -> -7f + jx; 1 -> 7f - jx; else -> 0f }
+                    fill.color = when (layer) { 0 -> withAlpha(0xFFFF2E5F.toInt(), 160); 1 -> withAlpha(0xFF2EF2FF.toInt(), 160); else -> col }
+                    c.drawRect(x - r + off, y - r, x + r + off, y + r, fill)
+                }
+                fill.color = 0xFF000000.toInt()
+                c.drawRect(x - r * 0.72f, y - r * 0.72f, x + r * 0.72f, y + r * 0.72f, fill)
+                for (k in 0 until 3) {
+                    val h = Math.floorMod(tick * 13 + k * 7, 10)
+                    if (h >= 4) continue
+                    val sy = y - r + (0.15f + k * 0.3f) * 2f * r
+                    fill.color = if (k == 1) Color.WHITE else col
+                    c.drawRect(x - r + (h - 2) * 14f, sy, x + r + (h - 2) * 14f, sy + r * 0.12f, fill)
+                }
+                val ex = x + lx * r * 0.28f; val ey = y + ly * r * 0.28f
+                fill.color = if (tick % 9 == 0) Color.WHITE else col
+                c.drawRect(ex - r * 0.18f, ey - r * 0.18f, ex + r * 0.18f, ey + r * 0.18f, fill)
+            }
+            else -> {
+                c.save(); c.translate(x, y); c.rotate(tt * 35f); c.scale(r, r)
+                fill.color = col
+                for (k in 0 until 10) { c.drawPath(spikePath, fill); c.rotate(36f) }
+                c.restore()
+                fill.color = col
+                c.drawCircle(x, y, r, fill)
+                fill.color = 0xFF16040A.toInt()
+                c.drawCircle(x, y, r * 0.74f, fill)
+                eye(c, x + lx * r * 0.12f, y + ly * r * 0.12f, r * 0.38f, lx, ly, base)
+            }
+        }
+    }
+
+    private fun eye(c: Canvas, x: Float, y: Float, r: Float, lx: Float, ly: Float, iris: Int) {
+        fill.color = 0xFFFFF0F2.toInt()
+        c.drawCircle(x, y, r, fill)
+        fill.color = iris
+        c.drawCircle(x + lx * r * 0.45f, y + ly * r * 0.45f, r * 0.45f, fill)
+        fill.color = 0xFF0A0A0A.toInt()
+        c.drawCircle(x + lx * r * 0.5f, y + ly * r * 0.5f, r * 0.2f, fill)
+    }
+
     private fun drawShots(c: Canvas) {
+        val sc = theme.shot
         for (s in shots) {
             if (!s.alive || !visible(s.x, s.y, 20f)) continue
             if (s.hostile) {
-                fill.color = withAlpha(0xFFFF3B3B.toInt(), 70)
+                fill.color = withAlpha(sc, 70)
                 c.drawCircle(s.x, s.y, s.r * 2f, fill)
-                fill.color = 0xFFFF5A5A.toInt()
+                fill.color = sc
                 c.drawCircle(s.x, s.y, s.r, fill)
                 fill.color = Color.WHITE
                 c.drawCircle(s.x, s.y, s.r * 0.45f, fill)
