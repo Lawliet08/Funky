@@ -74,8 +74,15 @@ class GameplayTest {
         return false
     }
 
-    /** Collects the orb while avoiding echoes with a simple repulsion steer. */
+    private fun setF(name: String, v: Float) = Game::class.java.getDeclaredField(name).let { it.isAccessible = true; it.setFloat(game, v) }
+
+    /** Collects the orb (invulnerable, so the test checks rules rather than bot skill). */
     private fun collectSafely(): Boolean {
+        setF("invuln", 999f)
+        try { return collectInner() } finally { setF("invuln", 0f) }
+    }
+
+    private fun collectInner(): Boolean {
         val startRound = i("round")
         ev(MotionEvent.ACTION_DOWN, fingerX, fingerY)
         repeat(900) {
@@ -115,9 +122,24 @@ class GameplayTest {
             assertEquals(r, echoes().size)
         }
         tick(50)
-        // Round index 4 is a prism orb: collecting it shatters 3 echoes then adds 1
+        // Round index 4 is the gold prism orb: collecting it starts HUNT mode
         assertTrue(collectSafely())
-        assertEquals(4 - 3 + 1, echoes().size)
+        assertEquals(5, echoes().size)
+        assertTrue("hunt started", f("huntT") > 0f)
+        tick(20)
+        shot("3a_hunt")
+        // During the hunt, touching echoes smashes them instead of killing you
+        repeat(12) {
+            if (f("huntT") <= 0f || game.st != Game.St.PLAY) return@repeat
+            val target = echoes().filter { it.fade > 0.3f }.minByOrNull { hypot(it.x - f("px"), it.y - f("py")) }
+                ?: run { tick(); return@repeat }
+            steerTo(target.x, target.y, maxFrames = 12, stepPx = 22f)
+        }
+        assertEquals(Game.St.PLAY, game.st)
+        assertTrue("smashed some echoes", i("smashed") > 0)
+        assertTrue(echoes().size < 5)
+        // wait out the hunt
+        while (f("huntT") > 0f && game.st == Game.St.PLAY) { if (!collectSafely()) break }
 
         // Build up a busier arena for a nice screenshot
         var rounds = 0
@@ -147,6 +169,18 @@ class GameplayTest {
         assertEquals(Game.St.SHOP, game.st)
         tick(30)
         shot("6_shop")
+    }
+
+    @Test
+    fun fuseBurnsOutIfYouStandStill() {
+        val m = Game::class.java.getDeclaredMethod("startRun", Boolean::class.java).apply { isAccessible = true }
+        m.invoke(game, false)
+        tick(60 * 5)
+        assertEquals(Game.St.PLAY, game.st)
+        tick(60 * 3)
+        assertEquals(Game.St.DEAD, game.st)
+        tick(90)
+        shot("7_fuse_out")
     }
 
     @Test

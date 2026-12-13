@@ -1,4 +1,4 @@
-# ECHOLOOP — *Outrun your past.*
+# ECHOLOOP — *Outrun your past. Then hunt it.*
 
 A one-thumb arcade game for Android in which **you are your own enemy**.
 
@@ -16,10 +16,14 @@ every death is clearly your own fault, and you always know what to do better nex
 
 | Mechanic | What it does |
 |---|---|
+| **Fuse** | Every orb must be grabbed before the fuse burns out (7 s, shrinking to 4.5 s). No camping, constant pressure. |
+| **HUNT!** | Every 5th orb is gold. It flips the game for 4.5 s: echoes turn blue, slow down and get scared, and you smash them for 200 → 400 → 800 → 1600 → 3200, with hit-stop, shockwaves and crunch. |
+| **Power-ups** | SHIELD (absorbs one hit), SLOW-MO (echoes crawl for 5 s), BOMB (blasts every nearby echo). |
+| **Missions** | 3 active goals (orbs, close calls, smashes, chains, score, power-ups) that pay ◆ and level up when cleared. |
+| **Combo shouts & waves** | NICE → GREAT → INSANE → UNSTOPPABLE → GODLIKE banners; a WAVE banner every 10 orbs. |
 | **Echoes** | Each round's path loops as a deadly ghost. They all restart together at the start of each round, so you can learn their patterns. A spawn ring warns where each one reappears. |
 | **Quick-grab combo** | Grab the orb before its ring timer runs out (2.2 s) to build a multiplier up to ×5. |
 | **Close calls** | Brush past an echo without touching it for bonus points and shards. This is the risk/reward layer. |
-| **Prism orbs** | Every 5th orb is gold. It **shatters your 3 oldest echoes**, which gives you a break and a big payoff. |
 | **Rising pressure** | Echoes replay slightly faster each round, up to 1.5× speed. |
 | **Rewind** | Once per run, spend 40 ◆ to erase the echo that killed you and keep going. |
 | **Daily Echo** | A seeded daily run (same orb layout for everyone that day), with a daily best and a streak bonus of up to +70 ◆/day. |
@@ -30,7 +34,7 @@ every event. All music and SFX are synthesized in code (`Sfx.kt`), so the APK is
 
 ## Install & play
 
-Sideload `release/Echoloop-1.0.apk` on any Android 8.0+ phone (enable *Install unknown apps*).
+Sideload `release/Echoloop-1.1.apk` on any Android 8.0+ phone (enable *Install unknown apps*).
 It is signed with a debug key, which is fine for testing but not for the Play Store (see below).
 
 ## Build
@@ -43,8 +47,8 @@ Requires JDK 17+ and the Android SDK (platform 35).
 ```
 
 `GameplayTest` drives the real game with touch events through Robolectric. It checks
-that orbs create echoes, prism orbs shatter them, touching an echo kills you, and that the daily
-seed is deterministic. It also renders every screen to `screenshots/`.
+that orbs create echoes, the gold orb starts HUNT and echoes can be smashed during it, the fuse
+kills you if you stand still, touching an echo kills you, and that the daily seed is deterministic. It also renders every screen to `screenshots/`.
 
 ## Code map
 

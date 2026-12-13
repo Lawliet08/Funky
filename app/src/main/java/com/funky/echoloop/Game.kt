@@ -13,14 +13,13 @@ import android.graphics.Typeface
 import android.view.MotionEvent
 import java.util.Random
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-/** A replay of one of the player's past rounds. Touching it is fatal. */
+/** A replay of one of the player's past rounds. Touching it is fatal (unless you're hunting). */
 class Echo(val pts: FloatArray, val n: Int) {
     var t = 0f
     var fade = 0f
@@ -31,6 +30,8 @@ class Echo(val pts: FloatArray, val n: Int) {
 
 class Skin(val name: String, val price: Int, val color: Int, val rainbow: Boolean = false)
 
+class MissionDef(val fmt: String, val targets: IntArray)
+
 private class Particle {
     var x = 0f; var y = 0f; var vx = 0f; var vy = 0f
     var life = 0f; var max = 1f; var color = 0; var size = 0f
@@ -40,12 +41,21 @@ private class Floater(val text: String, var x: Float, var y: Float, val color: I
     var life = 0f
 }
 
+private class Wave(val x: Float, val y: Float, val maxR: Float, val color: Int) {
+    var age = 0f
+}
+
 class Game(ctx: Context) {
     companion object {
-        const val SENS = 1.45f
+        const val SENS = 1.6f
         const val FADE_IN = 0.35f
         const val QUICK = 2.2f
         const val REVIVE_COST = 40
+        const val HUNT_TIME = 4.5f
+        const val SLOW_TIME = 5f
+        const val PU_SHIELD = 0
+        const val PU_SLOW = 1
+        const val PU_BOMB = 2
         val SKINS = arrayOf(
             Skin("PULSE", 0, 0xFF29F3FF.toInt()),
             Skin("EMBER", 100, 0xFFFF8A00.toInt()),
@@ -56,7 +66,19 @@ class Game(ctx: Context) {
             Skin("BLOSSOM", 1500, 0xFFFF7EC8.toInt()),
             Skin("PRISM", 2500, 0xFFFFFFFF.toInt(), rainbow = true),
         )
+        val MISSIONS = arrayOf(
+            MissionDef("GRAB %d ORBS IN ONE RUN", intArrayOf(8, 12, 16, 20, 25, 30, 40)),
+            MissionDef("GET %d CLOSE CALLS IN ONE RUN", intArrayOf(3, 5, 8, 12, 16, 20, 25)),
+            MissionDef("SMASH %d ECHOES IN ONE RUN", intArrayOf(2, 4, 6, 9, 12, 16, 20)),
+            MissionDef("CHAIN %d QUICK GRABS", intArrayOf(3, 4, 5, 6, 7, 8, 10)),
+            MissionDef("SCORE %d IN ONE RUN", intArrayOf(1500, 3000, 5000, 8000, 12000, 18000, 25000)),
+            MissionDef("USE %d POWER-UPS IN ONE RUN", intArrayOf(1, 2, 3, 4, 5, 6, 8)),
+        )
+        val PU_COLORS = intArrayOf(0xFF4DFFC3.toInt(), 0xFF8C7BFF.toInt(), 0xFFFF9F1C.toInt())
+        val PU_NAMES = arrayOf("SHIELD", "SLOW-MO", "BOMB")
+        val PU_DESC = arrayOf("BLOCKS ONE HIT", "ECHOES CRAWL", "BOOM")
         const val ECHO_COLOR = 0xFFFF2E63.toInt()
+        const val HUNT_COLOR = 0xFF3D7BFF.toInt()
         const val GOLD = 0xFFFFD23F.toInt()
         const val BG = 0xFF06060E.toInt()
     }
@@ -80,6 +102,7 @@ class Game(ctx: Context) {
     private var py = 0f
     private var pr = 10f
     private var invuln = 0f
+    private var shield = false
     private val TR = 26
     private val trailX = FloatArray(TR)
     private val trailY = FloatArray(TR)
@@ -89,6 +112,7 @@ class Game(ctx: Context) {
     private var rec = FloatArray(4096)
     private var recN = 0
     private val echoes = ArrayList<Echo>()
+    private val toSmash = ArrayList<Echo>()
 
     // orb
     private var ox = 0f
@@ -96,18 +120,38 @@ class Game(ctx: Context) {
     private var orbPrism = false
     private var orbBorn = 0f
 
+    // power-up on the field
+    private var puType = -1
+    private var pux = 0f
+    private var puy = 0f
+    private var puBorn = 0f
+
     // run
     private var round = 0
     private var score = 0
     private var combo = 0
+    private var maxCombo = 0
     private var roundTime = 0f
+    private var fuse = 0f
+    private var fuseMax = 7f
+    private var huntT = 0f
+    private var huntChain = 0
+    private var slowT = 0f
+    private var hitStop = 0f
     private var runNear = 0
+    private var smashed = 0
+    private var powerUsed = 0
     private var daily = false
     private var rng = Random()
+    private var puRng = Random()
     private var revived = false
     private var killer: Echo? = null
+    private var outOfTime = false
     private var deadTimer = 0f
     private var shardsAwarded = 0
+    private var missionShards = 0
+    private val missionsDone = ArrayList<String>()
+    private val slotLocked = BooleanArray(3) // a slot refilled mid-run only counts from the next run
     private var newBest = false
     private var dailyBonus = 0
     private var displayScore = 0f
@@ -116,11 +160,16 @@ class Game(ctx: Context) {
     private var shake = 0f
     private var flash = 0f
     private var flashColor = Color.WHITE
-    private val particles = Array(700) { Particle() }
+    private val particles = Array(800) { Particle() }
     private var partIdx = 0
     private val floaters = ArrayList<Floater>()
+    private val waves = ArrayList<Wave>()
     private var toast = ""
     private var toastT = 0f
+    private var banner = ""
+    private var bannerSub = ""
+    private var bannerColor = Color.WHITE
+    private var bannerT = 0f
 
     // input
     private var pid = -1
@@ -139,8 +188,12 @@ class Game(ctx: Context) {
     }
     private val glowCache = HashMap<Int, Shader>()
     private var vignette: Shader? = null
+    private var huntVignette: Shader? = null
     private val tmpRect = RectF()
     private val path = Path()
+    private val rng2 = Random()
+    private var sx = 0f
+    private var sy = 0f
 
     init {
         sfx.soundOn = store.sound
@@ -156,18 +209,22 @@ class Game(ctx: Context) {
         w = width.toFloat(); h = height.toFloat()
         S = min(w, h)
         val m = S * 0.04f
-        arena.set(m, h * 0.13f, w - m, h - m * 1.5f)
+        arena.set(m, h * 0.14f, w - m, h - m * 1.5f)
         pr = S * 0.026f
         vignette = RadialGradient(
             w / 2, h / 2, hypot(w, h) * 0.6f,
             intArrayOf(Color.TRANSPARENT, Color.TRANSPARENT, 0xCC000000.toInt()),
             floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
         )
+        huntVignette = RadialGradient(
+            w / 2, h / 2, hypot(w, h) * 0.6f,
+            intArrayOf(Color.TRANSPARENT, 0x103D7BFF, 0x703D7BFF),
+            floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+        )
         if (oldArena.width() > 0 && st != St.MENU && st != St.SHOP) {
-            px = arena.left + (px - oldArena.left) / oldArena.width() * arena.width()
-            py = arena.top + (py - oldArena.top) / oldArena.height() * arena.height()
-            ox = arena.left + (ox - oldArena.left) / oldArena.width() * arena.width()
-            oy = arena.top + (oy - oldArena.top) / oldArena.height() * arena.height()
+            fun rx(v: Float) = arena.left + (v - oldArena.left) / oldArena.width() * arena.width()
+            fun ry(v: Float) = arena.top + (v - oldArena.top) / oldArena.height() * arena.height()
+            px = rx(px); py = ry(py); ox = rx(ox); oy = ry(oy); pux = rx(pux); puy = ry(puy)
         }
     }
 
@@ -189,6 +246,7 @@ class Game(ctx: Context) {
     private fun goMenu() {
         st = St.MENU
         sfx.musicVol(0.35f)
+        sfx.musicRate(1f)
     }
 
     // =====================================================================
@@ -197,81 +255,164 @@ class Game(ctx: Context) {
 
     private fun startRun(isDaily: Boolean) {
         daily = isDaily
-        rng = if (isDaily) Random(Store.today().toLong() * 7919L) else Random()
+        val seed = Store.today().toLong() * 7919L
+        rng = if (isDaily) Random(seed) else Random()
+        puRng = if (isDaily) Random(seed + 1) else Random()
         echoes.clear()
-        round = 0; score = 0; combo = 0; runNear = 0
-        revived = false; killer = null; shardsAwarded = 0; newBest = false; dailyBonus = 0
+        round = 0; score = 0; combo = 0; maxCombo = 0; runNear = 0; smashed = 0; powerUsed = 0
+        revived = false; killer = null; outOfTime = false
+        shardsAwarded = 0; missionShards = 0; missionsDone.clear(); slotLocked.fill(false)
+        newBest = false; dailyBonus = 0
+        huntT = 0f; slowT = 0f; shield = false; hitStop = 0f
         displayScore = 0f
         px = arena.centerX(); py = arena.centerY()
         for (i in 0 until TR) { trailX[i] = px; trailY[i] = py }
         invuln = 0f
-        floaters.clear()
+        floaters.clear(); waves.clear(); bannerT = 0f
         st = St.PLAY
         sfx.musicVol(0.22f)
+        sfx.musicRate(1f)
         startRound()
     }
 
     private fun startRound() {
         recN = 0
         roundTime = 0f
-        for (e in echoes) { e.t = 0f; e.fade = 0f; e.nearCd = 0f; echoPos(e) }
+        fuseMax = max(4.5f, 7f - round * 0.06f)
+        fuse = fuseMax
+        for (e in echoes) { e.t = 0f; e.fade = 0f; e.nearCd = 0f; posAt(e, 0f) }
         spawnOrb()
+        puType = -1
+        if (round >= 2 && !orbPrism && puRng.nextFloat() < 0.38f) spawnPowerUp()
+    }
+
+    private fun randomSpot(r: Random, minFromPlayer: Float): Pair<Float, Float> {
+        val m = 0.08f
+        var nx = m + r.nextFloat() * (1 - 2 * m)
+        var ny = m + r.nextFloat() * (1 - 2 * m)
+        val aw = arena.width(); val ah = arena.height()
+        val pnx = (px - arena.left) / aw; val pny = (py - arena.top) / ah
+        fun d() = hypot((nx - pnx) * aw, (ny - pny) * ah)
+        if (d() < minFromPlayer) { nx = 1 - nx; ny = 1 - ny }
+        if (d() < minFromPlayer) {
+            var dx = (nx - pnx) * aw; var dy = (ny - pny) * ah
+            val l = hypot(dx, dy).let { if (it < 1f) { dx = 1f; dy = 0f; 1f } else it }
+            nx = (pnx + dx / l * minFromPlayer / aw).coerceIn(m, 1 - m)
+            ny = (pny + dy / l * minFromPlayer / ah).coerceIn(m, 1 - m)
+        }
+        return (arena.left + nx * aw) to (arena.top + ny * ah)
     }
 
     private fun spawnOrb() {
-        val m = 0.08f
-        var nx = m + rng.nextFloat() * (1 - 2 * m)
-        var ny = m + rng.nextFloat() * (1 - 2 * m)
-        val aw = arena.width(); val ah = arena.height()
-        val pnx = (px - arena.left) / aw; val pny = (py - arena.top) / ah
-        val minD = S * 0.33f
-        fun d() = hypot((nx - pnx) * aw, (ny - pny) * ah)
-        if (d() < minD) { nx = 1 - nx; ny = 1 - ny }
-        if (d() < minD) {
-            var dx = (nx - pnx) * aw; var dy = (ny - pny) * ah
-            val l = hypot(dx, dy).let { if (it < 1f) { dx = 1f; dy = 0f; 1f } else it }
-            nx = (pnx + dx / l * minD / aw).coerceIn(m, 1 - m)
-            ny = (pny + dy / l * minD / ah).coerceIn(m, 1 - m)
-        }
-        ox = arena.left + nx * aw
-        oy = arena.top + ny * ah
+        val (x, y) = randomSpot(rng, S * 0.33f)
+        ox = x; oy = y
         orbPrism = round % 5 == 4
         orbBorn = t
     }
 
-    private fun echoSpeed() = min(1.5f, 1f + round * 0.012f)
+    private fun spawnPowerUp() {
+        var best: Pair<Float, Float>? = null
+        repeat(6) {
+            val p = randomSpot(puRng, S * 0.2f)
+            if (hypot(p.first - ox, p.second - oy) > S * 0.18f) { best = p; return@repeat }
+        }
+        val p = best ?: return
+        pux = p.first; puy = p.second
+        puType = puRng.nextInt(3)
+        puBorn = t
+    }
+
+    private fun echoSpeed(): Float {
+        var s = min(1.5f, 1f + round * 0.012f)
+        if (huntT > 0f) s *= 0.5f
+        if (slowT > 0f) s *= 0.45f
+        return s
+    }
+
     private fun mult() = 1f + min(combo, 8) * 0.5f
+
+    private fun showBanner(text: String, sub: String, color: Int) {
+        banner = text; bannerSub = sub; bannerColor = color; bannerT = 1.4f
+    }
 
     private fun collect() {
         val quick = roundTime < QUICK
         combo = if (quick) combo + 1 else 0
+        maxCombo = max(maxCombo, combo)
         val pts = (100 * mult()).toInt() + if (quick) 50 else 0
         score += pts
         store.totalOrbs = store.totalOrbs + 1
         val col = if (orbPrism) GOLD else skinColor()
         burst(ox, oy, col, 26, S * 0.6f)
         floaters.add(Floater("+$pts", ox, oy - S * 0.05f, col, S * 0.055f))
-        if (combo >= 2) floaters.add(Floater("x${fmtMult()} COMBO", ox, oy - S * 0.11f, Color.WHITE, S * 0.04f))
         sfx.play("pickup", 0.8f, 1f + min(combo, 8) * 0.1f)
         haptics.buzz(12, 90)
 
-        if (orbPrism && echoes.isNotEmpty()) {
-            val k = min(3, echoes.size)
-            repeat(k) {
-                val e = echoes.removeAt(0)
-                burst(e.x, e.y, ECHO_COLOR, 30, S * 0.8f)
-                burst(e.x, e.y, GOLD, 14, S * 0.5f)
-            }
-            floaters.add(Floater("SHATTER ×$k", w / 2, arena.top + arena.height() * 0.3f, GOLD, S * 0.07f))
-            flash = 0.35f; flashColor = GOLD
-            shake = max(shake, 0.35f)
-            sfx.play("shatter")
-            haptics.buzz(40, 180)
+        val shout = when (combo) {
+            3 -> "NICE!"; 5 -> "GREAT!"; 7 -> "INSANE!"; 9 -> "UNSTOPPABLE!"
+            else -> if (combo > 9 && combo % 3 == 0) "GODLIKE!" else null
         }
+        if (shout != null) {
+            showBanner(shout, "x${fmtMult()} MULTIPLIER", skinColor())
+            waves.add(Wave(px, py, S * 0.5f, skinColor()))
+        }
+
+        if (orbPrism) startHunt()
 
         if (recN >= 4) echoes.add(Echo(rec.copyOf(recN), recN / 2))
         round++
+        if (round % 10 == 0 && shout == null && !orbPrism) showBanner("WAVE ${round / 10 + 1}", "ECHOES GETTING FASTER", Color.WHITE)
         startRound()
+    }
+
+    private fun startHunt() {
+        huntT = HUNT_TIME
+        huntChain = 0
+        showBanner("HUNT!", "SMASH YOUR ECHOES", HUNT_COLOR)
+        flash = 0.4f; flashColor = HUNT_COLOR
+        shake = max(shake, 0.3f)
+        waves.add(Wave(ox, oy, S * 1.2f, HUNT_COLOR))
+        sfx.play("hunt", 0.9f)
+        sfx.musicRate(1.12f)
+        haptics.buzz(60, 200)
+    }
+
+    private fun smash(e: Echo, cause: String) {
+        smashed++
+        val pts: Int
+        if (huntT > 0f && cause == "hunt") {
+            huntChain++
+            pts = 200 shl min(huntChain - 1, 4)
+        } else pts = 150
+        score += pts
+        floaters.add(Floater("+$pts", e.x, e.y - S * 0.05f, if (cause == "hunt") HUNT_COLOR else GOLD, S * (0.05f + min(huntChain, 5) * 0.008f)))
+        burst(e.x, e.y, ECHO_COLOR, 34, S * 0.9f)
+        burst(e.x, e.y, Color.WHITE, 12, S * 0.6f)
+        waves.add(Wave(e.x, e.y, S * 0.22f, Color.WHITE))
+        hitStop = 0.07f
+        shake = max(shake, 0.45f)
+        sfx.play("smash", 1f, 1f + min(huntChain, 8) * 0.08f)
+        haptics.buzz(35, 220)
+    }
+
+    private fun usePowerUp(type: Int) {
+        powerUsed++
+        puType = -1
+        sfx.play("power")
+        haptics.buzz(25, 160)
+        burst(pux, puy, PU_COLORS[type], 24, S * 0.5f)
+        showBanner(PU_NAMES[type], PU_DESC[type], PU_COLORS[type])
+        when (type) {
+            PU_SHIELD -> shield = true
+            PU_SLOW -> slowT = SLOW_TIME
+            PU_BOMB -> {
+                val r = S * 0.34f
+                waves.add(Wave(px, py, r, PU_COLORS[PU_BOMB]))
+                flash = 0.3f; flashColor = PU_COLORS[PU_BOMB]
+                val hit = echoes.filter { it.fade > 0.2f && hypot(it.x - px, it.y - py) < r }
+                for (e in hit) { smash(e, "bomb"); echoes.remove(e) }
+            }
+        }
     }
 
     private fun near(e: Echo) {
@@ -283,18 +424,22 @@ class Game(ctx: Context) {
         haptics.buzz(8, 60)
     }
 
-    private fun die(e: Echo) {
+    private fun die(e: Echo?) {
         killer = e
+        outOfTime = e == null
         st = St.DEAD
         deadTimer = 0f
         pid = -1
+        huntT = 0f; slowT = 0f
+        sfx.musicRate(1f)
         burst(px, py, skinColor(), 70, S * 1.3f)
-        burst(e.x, e.y, ECHO_COLOR, 40, S * 0.9f)
+        if (e != null) burst(e.x, e.y, ECHO_COLOR, 40, S * 0.9f)
         shake = 1f
         flash = 0.6f; flashColor = ECHO_COLOR
         sfx.play("death")
         haptics.buzz(220, 255)
         store.runs = store.runs + 1
+        checkMissions()
         awardShards()
         if (daily) {
             if (score > store.dailyBest) { store.dailyBest = score; newBest = true }
@@ -310,7 +455,7 @@ class Game(ctx: Context) {
         }
     }
 
-    private fun earned() = score / 40 + round * 2 + runNear
+    private fun earned() = score / 80 + round + runNear + smashed * 2
 
     private fun awardShards() {
         val e = earned()
@@ -327,12 +472,50 @@ class Game(ctx: Context) {
             burst(k.x, k.y, GOLD, 30, S * 0.7f)
         }
         killer = null
+        outOfTime = false
         invuln = 2f
         combo = 0
         st = St.PLAY
         flash = 0.4f; flashColor = GOLD
         sfx.play("shatter")
         startRound()
+    }
+
+    // ------------------------- missions -------------------------
+
+    private fun missionProgress(type: Int) = when (type) {
+        0 -> round; 1 -> runNear; 2 -> smashed; 3 -> maxCombo; 4 -> score; else -> powerUsed
+    }
+
+    private fun missionTarget(type: Int): Int {
+        val d = MISSIONS[type]
+        val lvl = store.typeLevel(type)
+        return if (lvl < d.targets.size) d.targets[lvl] else d.targets.last() + (lvl - d.targets.size + 1) * d.targets.last() / 4
+    }
+
+    private fun missionText(type: Int) = String.format(MISSIONS[type].fmt, missionTarget(type))
+    private fun missionReward(type: Int) = 30 + store.typeLevel(type) * 20
+
+    private fun checkMissions() {
+        for (slot in 0 until 3) {
+            if (slotLocked[slot]) continue
+            val type = store.slotType(slot)
+            if (missionProgress(type) >= missionTarget(type)) {
+                val reward = missionReward(type)
+                missionsDone.add(missionText(type))
+                store.shards = store.shards + reward
+                missionShards += reward
+                store.setTypeLevel(type, store.typeLevel(type) + 1)
+                val used = (0 until 3).filter { it != slot }.map { store.slotType(it) }.toSet()
+                val free = MISSIONS.indices.filter { it !in used && it != type }
+                store.setSlotType(slot, free[rng2.nextInt(free.size)])
+                slotLocked[slot] = true
+                if (st == St.PLAY) {
+                    showBanner("MISSION COMPLETE", "+$reward ◆", GOLD)
+                    sfx.play("buy")
+                }
+            }
+        }
     }
 
     // =====================================================================
@@ -344,7 +527,9 @@ class Game(ctx: Context) {
         shake = max(0f, shake - dt * 2.2f)
         flash = max(0f, flash - dt * 1.8f)
         toastT -= dt
+        bannerT -= dt
         displayScore += (score - displayScore) * min(1f, dt * 12f)
+        if (hitStop > 0f) { hitStop -= dt; updateFx(dt * 0.25f); return }
         updateFx(dt)
         when (st) {
             St.PLAY -> updatePlay(dt)
@@ -356,6 +541,15 @@ class Game(ctx: Context) {
     private fun updatePlay(dt: Float) {
         roundTime += dt
         invuln = max(0f, invuln - dt)
+        slowT = max(0f, slowT - dt)
+        if (huntT > 0f) {
+            huntT -= dt
+            if (huntT <= 0f) { huntT = 0f; sfx.musicRate(1f) }
+        } else {
+            fuse -= dt
+            if (fuse < 2f && ((fuse * 4).toInt() != ((fuse + dt) * 4).toInt())) sfx.play("tick", 0.5f, if (fuse < 1f) 1.4f else 1f)
+            if (fuse <= 0f) { die(null); return }
+        }
 
         if (recN + 2 > rec.size) rec = rec.copyOf(rec.size * 2)
         rec[recN++] = (px - arena.left) / arena.width()
@@ -367,6 +561,7 @@ class Game(ctx: Context) {
         val sp = echoSpeed()
         val hitR = pr * 2f * 0.72f
         val nearR = pr * 2f + S * 0.04f
+        toSmash.clear()
         for (e in echoes) {
             if (e.n >= 2) {
                 e.t += sp
@@ -374,20 +569,29 @@ class Game(ctx: Context) {
             }
             e.fade = min(1f, e.fade + dt / FADE_IN)
             e.nearCd -= dt
-            echoPos(e)
-            if (e.fade >= 1f && invuln <= 0f) {
-                val d = hypot(e.x - px, e.y - py)
-                if (d < hitR) { die(e); return }
-                if (d < nearR && e.nearCd <= 0f) { e.nearCd = 1.2f; near(e) }
+            posAt(e, e.t)
+            val d = hypot(e.x - px, e.y - py)
+            if (huntT > 0f) {
+                if (e.fade > 0.3f && d < pr * 2.3f) toSmash.add(e)
+            } else if (e.fade >= 1f && invuln <= 0f) {
+                if (d < hitR) {
+                    if (shield) {
+                        shield = false
+                        invuln = 1f
+                        toSmash.add(e)
+                        showBanner("SHIELD BROKE", "", PU_COLORS[PU_SHIELD])
+                    } else { die(e); return }
+                } else if (d < nearR && e.nearCd <= 0f) { e.nearCd = 1.2f; near(e) }
             }
         }
+        for (e in toSmash) { smash(e, if (huntT > 0f) "hunt" else "shield"); echoes.remove(e) }
 
+        if (puType >= 0 && hypot(pux - px, puy - py) < pr + S * 0.035f) usePowerUp(puType)
         if (hypot(ox - px, oy - py) < pr + orbR()) collect()
+        if ((t * 4).toInt() != ((t - dt) * 4).toInt()) checkMissions()
     }
 
     private fun orbR() = S * 0.03f
-
-    private fun echoPos(e: Echo) = posAt(e, e.t)
 
     /** Computes echo [e]'s position at sample time [tt] into sx/sy (and e.x/e.y when [writeToEcho]). */
     private fun posAt(e: Echo, tt: Float, writeToEcho: Boolean = true) {
@@ -404,8 +608,6 @@ class Game(ctx: Context) {
         if (writeToEcho) { e.x = x; e.y = y }
         sx = x; sy = y
     }
-    private var sx = 0f
-    private var sy = 0f
 
     private fun updateFx(dt: Float) {
         for (p in particles) {
@@ -421,6 +623,8 @@ class Game(ctx: Context) {
             f.y -= S * 0.08f * dt
             if (f.life > 1.1f) it.remove()
         }
+        val wi = waves.iterator()
+        while (wi.hasNext()) { val wv = wi.next(); wv.age += dt; if (wv.age > 0.5f) wi.remove() }
     }
 
     private fun burst(x: Float, y: Float, color: Int, n: Int, speed: Float) {
@@ -437,7 +641,6 @@ class Game(ctx: Context) {
             p.size = S * (0.004f + rng2.nextFloat() * 0.01f)
         }
     }
-    private val rng2 = Random()
 
     // =====================================================================
     // input
@@ -532,9 +735,11 @@ class Game(ctx: Context) {
     // drawing
     // =====================================================================
 
+    private fun rainbow() = Color.HSVToColor(floatArrayOf(((t * 120f).toInt() / 10 * 10 % 360).toFloat(), 0.75f, 1f))
+
     private fun skinColor(): Int {
         val s = SKINS[store.skin.coerceIn(0, SKINS.size - 1)]
-        return if (s.rainbow) Color.HSVToColor(floatArrayOf(((t * 120f).toInt() / 10 * 10 % 360).toFloat(), 0.75f, 1f)) else s.color
+        return if (s.rainbow) rainbow() else s.color
     }
 
     private fun withAlpha(c: Int, a: Int) = (c and 0x00FFFFFF) or (a.coerceIn(0, 255) shl 24)
@@ -596,6 +801,7 @@ class Game(ctx: Context) {
             St.PLAY, St.PAUSE, St.DEAD -> {
                 drawWorld(c)
                 drawHud(c)
+                drawBanner(c)
                 if (st == St.PAUSE) drawPause(c)
                 if (st == St.DEAD && deadTimer > 0.8f) drawDead(c)
             }
@@ -620,51 +826,76 @@ class Game(ctx: Context) {
         val g = S * 0.08f
         val off = (t * S * 0.01f) % g
         stroke.strokeWidth = 1f
-        stroke.color = 0x12FFFFFF
+        stroke.color = if (huntT > 0f && st == St.PLAY) 0x283D7BFF else 0x12FFFFFF
         var x = -off
         while (x < w) { c.drawLine(x, 0f, x, h, stroke); x += g }
         var y = -off
         while (y < h) { c.drawLine(0f, y, w, y, stroke); y += g }
-        vignette?.let { fill.shader = it; c.drawRect(0f, 0f, w, h, fill); fill.shader = null }
+        val v = if (huntT > 0f && st != St.MENU && st != St.SHOP) huntVignette else vignette
+        v?.let { fill.shader = it; c.drawRect(0f, 0f, w, h, fill); fill.shader = null }
     }
 
     private fun drawWorld(c: Canvas) {
-        // arena
+        val hunting = huntT > 0f
+        // arena (border turns red as the fuse runs out)
         stroke.strokeWidth = S * 0.004f
-        stroke.color = withAlpha(skinColor(), 50)
+        stroke.color = when {
+            hunting -> withAlpha(HUNT_COLOR, 160)
+            fuse < 2f && st == St.PLAY -> withAlpha(ECHO_COLOR, (90 + 90 * sin(t * 20)).toInt())
+            else -> withAlpha(skinColor(), 50)
+        }
         c.drawRoundRect(arena, S * 0.03f, S * 0.03f, stroke)
+
+        // shockwaves
+        for (wv in waves) {
+            val k = wv.age / 0.5f
+            stroke.strokeWidth = S * 0.012f * (1 - k)
+            stroke.color = withAlpha(wv.color, ((1 - k) * 220).toInt())
+            c.drawCircle(wv.x, wv.y, wv.maxR * (0.2f + 0.8f * k), stroke)
+        }
 
         // echoes
         val sp = echoSpeed()
+        val huntEnding = hunting && huntT < 1.2f && ((t * 8).toInt() % 2 == 0)
+        val ecol = if (hunting) (if (huntEnding) Color.WHITE else HUNT_COLOR) else ECHO_COLOR
         for ((idx, e) in echoes.withIndex()) {
             val age = (echoes.size - 1 - idx).toFloat()
             val baseA = (255 * (1f - min(0.35f, age * 0.03f))).toInt()
-            // trail
             for (k in 14 downTo 1) {
                 val tt = e.t - k * 2f * sp
                 if (tt < 0f) continue
                 posAt(e, tt, false)
                 val f = 1f - k / 15f
                 fill.shader = null
-                fill.color = withAlpha(ECHO_COLOR, (f * 80 * e.fade).toInt())
+                fill.color = withAlpha(ecol, (f * 80 * e.fade).toInt())
                 c.drawCircle(sx, sy, pr * (0.35f + 0.6f * f), fill)
             }
             if (e.fade < 1f) {
-                // spawn warning ring
                 stroke.strokeWidth = S * 0.004f
-                stroke.color = withAlpha(ECHO_COLOR, (180 * e.fade).toInt())
+                stroke.color = withAlpha(ecol, (180 * e.fade).toInt())
                 c.drawCircle(e.x, e.y, pr * (3f - 2f * e.fade), stroke)
-                glow(c, e.x, e.y, pr * 2.2f, ECHO_COLOR, (60 * e.fade).toInt())
-                fill.color = withAlpha(ECHO_COLOR, (90 * e.fade).toInt())
+                glow(c, e.x, e.y, pr * 2.2f, ecol, (60 * e.fade).toInt())
+                fill.color = withAlpha(ecol, (90 * e.fade).toInt())
                 c.drawCircle(e.x, e.y, pr, fill)
             } else {
-                glow(c, e.x, e.y, pr * 3.2f, ECHO_COLOR, (baseA * 0.55f).toInt())
-                fill.color = withAlpha(ECHO_COLOR, baseA)
-                c.drawCircle(e.x, e.y, pr, fill)
-                fill.color = withAlpha(0x2A0010, 220)
-                c.drawCircle(e.x, e.y, pr * 0.5f, fill)
+                glow(c, e.x, e.y, pr * 3.2f, ecol, (baseA * 0.55f).toInt())
+                fill.color = withAlpha(ecol, baseA)
+                val wob = if (hunting) 1f + 0.12f * sin(t * 18 + idx) else 1f
+                c.drawCircle(e.x, e.y, pr * wob, fill)
+                if (hunting) {
+                    // frightened face: two eyes
+                    fill.color = Color.WHITE
+                    c.drawCircle(e.x - pr * 0.35f, e.y - pr * 0.15f, pr * 0.18f, fill)
+                    c.drawCircle(e.x + pr * 0.35f, e.y - pr * 0.15f, pr * 0.18f, fill)
+                } else {
+                    fill.color = withAlpha(0x2A0010, 220)
+                    c.drawCircle(e.x, e.y, pr * 0.5f, fill)
+                }
             }
         }
+
+        // power-up
+        if (puType >= 0 && st != St.DEAD) drawPowerUp(c, pux, puy, puType, min(1f, (t - puBorn) * 5f))
 
         // orb
         if (st != St.DEAD) {
@@ -672,7 +903,7 @@ class Game(ctx: Context) {
             val pop = min(1f, age * 5f)
             val pulse = 1f + 0.12f * sin(t * 6f)
             val oc = if (orbPrism) GOLD else Color.WHITE
-            val r = orbR() * pop * pulse
+            val r = orbR() * pop * pulse * (if (orbPrism) 1.25f else 1f)
             glow(c, ox, oy, r * 3.5f, if (orbPrism) GOLD else skinColor(), 150)
             fill.color = oc
             c.drawCircle(ox, oy, r * 0.6f, fill)
@@ -689,7 +920,6 @@ class Game(ctx: Context) {
                 path.close()
                 c.drawPath(path, stroke)
             }
-            // quick-bonus timer arc
             if (roundTime < QUICK && st == St.PLAY) {
                 val frac = 1f - roundTime / QUICK
                 tmpRect.set(ox - r * 1.6f, oy - r * 1.6f, ox + r * 1.6f, oy + r * 1.6f)
@@ -703,27 +933,68 @@ class Game(ctx: Context) {
 
         // player
         if (st != St.DEAD) {
-            val pc = skinColor()
+            val pc = if (hunting) Color.WHITE else skinColor()
+            val sizeK = if (hunting) 1.25f else 1f
             for (k in 1 until TR) {
                 val i = (trailHead - k + TR * 2) % TR
                 val f = 1f - k.toFloat() / TR
-                fill.color = withAlpha(pc, (f * 110).toInt())
-                c.drawCircle(trailX[i], trailY[i], pr * f * 0.85f, fill)
+                fill.color = withAlpha(if (hunting) HUNT_COLOR else pc, (f * 110).toInt())
+                c.drawCircle(trailX[i], trailY[i], pr * f * 0.85f * sizeK, fill)
             }
             val blink = invuln > 0f && ((t * 12).toInt() % 2 == 0)
             if (!blink) {
-                glow(c, px, py, pr * 3.6f, pc, 200)
+                glow(c, px, py, pr * 3.6f * sizeK, if (hunting) HUNT_COLOR else pc, 200)
                 fill.color = pc
-                c.drawCircle(px, py, pr, fill)
-                fill.color = Color.WHITE
-                c.drawCircle(px, py, pr * 0.5f, fill)
+                c.drawCircle(px, py, pr * sizeK, fill)
+                fill.color = if (hunting) HUNT_COLOR else Color.WHITE
+                c.drawCircle(px, py, pr * 0.5f * sizeK, fill)
+            }
+            if (shield) {
+                stroke.strokeWidth = S * 0.006f
+                stroke.color = withAlpha(PU_COLORS[PU_SHIELD], (180 + 60 * sin(t * 6)).toInt())
+                c.drawCircle(px, py, pr * 1.9f, stroke)
             }
         }
 
-        // floaters
         for (f in floaters) {
             val a = ((1f - f.life / 1.1f) * 255).toInt()
             text(c, f.text, f.x, f.y, f.size, f.color, alpha = a)
+        }
+    }
+
+    private fun drawPowerUp(c: Canvas, x: Float, y: Float, type: Int, pop: Float) {
+        val col = PU_COLORS[type]
+        val r = S * 0.032f * pop * (1f + 0.08f * sin(t * 5))
+        glow(c, x, y, r * 3f, col, 140)
+        c.save(); c.translate(x, y); c.rotate(t * 60f)
+        fill.color = withAlpha(0x0C0C1C, 230)
+        tmpRect.set(-r, -r, r, r)
+        c.drawRoundRect(tmpRect, r * 0.3f, r * 0.3f, fill)
+        stroke.strokeWidth = S * 0.005f; stroke.color = col
+        c.drawRoundRect(tmpRect, r * 0.3f, r * 0.3f, stroke)
+        c.restore()
+        fill.color = col
+        stroke.color = col
+        when (type) {
+            PU_SHIELD -> {
+                stroke.strokeWidth = S * 0.005f
+                c.drawCircle(x, y, r * 0.55f, stroke)
+                c.drawCircle(x, y, r * 0.22f, fill)
+            }
+            PU_SLOW -> {
+                path.reset()
+                path.moveTo(x - r * 0.45f, y - r * 0.55f); path.lineTo(x + r * 0.45f, y - r * 0.55f)
+                path.lineTo(x - r * 0.45f, y + r * 0.55f); path.lineTo(x + r * 0.45f, y + r * 0.55f)
+                path.close()
+                c.drawPath(path, fill)
+            }
+            else -> {
+                stroke.strokeWidth = S * 0.006f
+                for (k in 0 until 8) {
+                    val a = k * PI.toFloat() / 4f
+                    c.drawLine(x + cos(a) * r * 0.2f, y + sin(a) * r * 0.2f, x + cos(a) * r * 0.6f, y + sin(a) * r * 0.6f, stroke)
+                }
+            }
         }
     }
 
@@ -737,6 +1008,16 @@ class Game(ctx: Context) {
         }
     }
 
+    private fun drawBanner(c: Canvas) {
+        if (bannerT <= 0f || st != St.PLAY) return
+        val age = 1.4f - bannerT
+        val pop = if (age < 0.12f) 0.6f + age / 0.12f * 0.55f else if (age < 0.22f) 1.15f - (age - 0.12f) * 1.5f else 1f
+        val a = (min(1f, bannerT * 3f) * 255).toInt()
+        val y = arena.top + arena.height() * 0.28f
+        text(c, banner, w / 2, y, S * 0.12f * pop, bannerColor, alpha = a)
+        if (bannerSub.isNotEmpty()) text(c, bannerSub, w / 2, y + S * 0.065f, S * 0.04f, Color.WHITE, alpha = a)
+    }
+
     private fun fmtMult(): String {
         val m = mult()
         return if (m == m.toInt().toFloat()) m.toInt().toString() else String.format("%.1f", m)
@@ -744,33 +1025,51 @@ class Game(ctx: Context) {
 
     private fun drawHud(c: Canvas) {
         val top = arena.top
-        text(c, displayScore.toInt().toString(), w / 2, top * 0.55f, S * 0.09f, Color.WHITE)
+        text(c, displayScore.toInt().toString(), w / 2, top * 0.5f, S * 0.09f, Color.WHITE)
         val bestLabel = if (daily) "DAILY BEST ${store.dailyBest}" else "BEST ${store.best}"
-        text(c, bestLabel, w / 2, top * 0.82f, S * 0.032f, 0xFF8888AA.toInt())
-        text(c, "ECHOES", arena.left + S * 0.01f, top * 0.42f, S * 0.03f, 0xFF8888AA.toInt(), Paint.Align.LEFT)
-        text(c, echoes.size.toString(), arena.left + S * 0.01f, top * 0.78f, S * 0.065f, ECHO_COLOR, Paint.Align.LEFT)
+        text(c, bestLabel, w / 2, top * 0.72f, S * 0.032f, 0xFF8888AA.toInt())
+        text(c, "ECHOES", arena.left + S * 0.01f, top * 0.38f, S * 0.03f, 0xFF8888AA.toInt(), Paint.Align.LEFT)
+        text(c, echoes.size.toString(), arena.left + S * 0.01f, top * 0.7f, S * 0.065f, if (huntT > 0f) HUNT_COLOR else ECHO_COLOR, Paint.Align.LEFT)
         if (combo > 0) {
-            text(c, "x${fmtMult()}", arena.right - S * 0.12f, top * 0.78f, S * 0.055f, skinColor(), Paint.Align.RIGHT)
+            text(c, "x${fmtMult()}", arena.right - S * 0.12f, top * 0.7f, S * 0.055f, skinColor(), Paint.Align.RIGHT)
         }
-        // pause button
-        val bx = arena.right - S * 0.04f; val by = top * 0.55f; val bs = S * 0.035f
+        val bx = arena.right - S * 0.04f; val by = top * 0.5f; val bs = S * 0.035f
         btns["pause"] = RectF(bx - bs * 1.4f, by - bs * 1.4f, bx + bs * 1.4f, by + bs * 1.4f)
         fill.color = 0xAAFFFFFF.toInt()
         c.drawRect(bx - bs * 0.6f, by - bs * 0.7f, bx - bs * 0.2f, by + bs * 0.7f, fill)
         c.drawRect(bx + bs * 0.2f, by - bs * 0.7f, bx + bs * 0.6f, by + bs * 0.7f, fill)
 
-        // tutorial hints
+        // fuse / hunt / slow bar
+        val barY = top - S * 0.025f
+        val bl = arena.left; val br = arena.right
+        val bh = S * 0.014f
+        fill.color = 0x22FFFFFF
+        tmpRect.set(bl, barY - bh / 2, br, barY + bh / 2)
+        c.drawRoundRect(tmpRect, bh, bh, fill)
+        val (frac, col) = when {
+            huntT > 0f -> huntT / HUNT_TIME to HUNT_COLOR
+            else -> (fuse / fuseMax).coerceIn(0f, 1f) to
+                if (fuse < 2f) (if ((t * 8).toInt() % 2 == 0) ECHO_COLOR else Color.WHITE) else skinColor()
+        }
+        fill.color = col
+        tmpRect.set(bl, barY - bh / 2, bl + (br - bl) * frac, barY + bh / 2)
+        c.drawRoundRect(tmpRect, bh, bh, fill)
+        val label = when { huntT > 0f -> "HUNT"; else -> "FUSE" }
+        text(c, label, bl, barY - bh * 1.2f, S * 0.026f, col, Paint.Align.LEFT)
+        if (slowT > 0f) text(c, "SLOW-MO ${"%.1f".format(slowT)}", br, barY - bh * 1.2f, S * 0.026f, PU_COLORS[PU_SLOW], Paint.Align.RIGHT)
+
         if (st == St.PLAY && store.runs < 3) {
             val hint = when (round) {
-                0 -> "DRAG ANYWHERE TO MOVE · GRAB THE ORB"
-                1 -> "THAT RED GHOST IS YOUR PAST. AVOID IT."
-                2, 3 -> "EVERY ORB ADDS AN ECHO. MOVE SMART."
-                4 -> "GOLD PRISM ORB SHATTERS OLD ECHOES"
+                0 -> "DRAG ANYWHERE · GRAB THE ORB BEFORE THE FUSE BURNS"
+                1 -> "THAT RED GHOST IS YOUR PAST. DON'T TOUCH IT."
+                2 -> "BRUSH PAST ECHOES FOR CLOSE-CALL POINTS"
+                3 -> "GRAB POWER-UPS: SHIELD · SLOW-MO · BOMB"
+                4 -> "GOLD ORB = HUNT! TURN THE TABLES"
                 else -> null
             }
             if (hint != null) {
                 val a = (150 + 100 * sin(t * 4)).toInt()
-                text(c, hint, w / 2, arena.bottom - S * 0.05f, S * 0.036f, Color.WHITE, alpha = a)
+                text(c, hint, w / 2, arena.bottom - S * 0.05f, S * 0.034f, Color.WHITE, alpha = a)
             }
         }
         if (daily && st == St.PLAY && round == 0) {
@@ -786,46 +1085,85 @@ class Game(ctx: Context) {
 
     private fun drawPause(c: Canvas) {
         dim(c, 170)
-        text(c, "PAUSED", w / 2, h * 0.38f, S * 0.11f, Color.WHITE)
+        text(c, "PAUSED", w / 2, h * 0.3f, S * 0.11f, Color.WHITE)
+        drawMissionList(c, h * 0.37f, false)
         val bw = S * 0.6f; val bh = S * 0.14f
-        button(c, "resume", w / 2, h * 0.5f, bw, bh, "RESUME", skinColor())
-        button(c, "quit", w / 2, h * 0.5f + bh * 1.3f, bw, bh, "MENU", 0xFF8888AA.toInt())
+        button(c, "resume", w / 2, h * 0.6f, bw, bh, "RESUME", skinColor())
+        button(c, "quit", w / 2, h * 0.6f + bh * 1.3f, bw, bh, "MENU", 0xFF8888AA.toInt())
+    }
+
+    /** Draws the 3 active missions; with [progress] shows this run's progress. Returns the y below it. */
+    private fun drawMissionList(c: Canvas, y0: Float, progress: Boolean, alpha: Int = 255): Float {
+        var y = y0
+        text(c, "MISSIONS", w / 2, y, S * 0.032f, GOLD, alpha = alpha)
+        y += S * 0.055f
+        val left = w * 0.12f; val right = w * 0.88f
+        for (slot in 0 until 3) {
+            val type = store.slotType(slot)
+            text(c, missionText(type), left, y, S * 0.034f, Color.WHITE, Paint.Align.LEFT, alpha)
+            val locked = progress && slotLocked[slot]
+            val rightLabel = when {
+                locked -> "NEW · NEXT RUN"
+                progress -> "${min(missionProgress(type), missionTarget(type))}/${missionTarget(type)}"
+                else -> "+${missionReward(type)} ◆"
+            }
+            text(c, rightLabel, right, y, S * 0.034f, if (progress) 0xFF9999BB.toInt() else GOLD, Paint.Align.RIGHT, alpha)
+            if (progress && !locked) {
+                val f = min(1f, missionProgress(type).toFloat() / missionTarget(type))
+                fill.color = withAlpha(0x2A2A44, alpha)
+                tmpRect.set(left, y + S * 0.012f, right, y + S * 0.018f)
+                c.drawRect(tmpRect, fill)
+                fill.color = withAlpha(GOLD, alpha)
+                tmpRect.set(left, y + S * 0.012f, left + (right - left) * f, y + S * 0.018f)
+                c.drawRect(tmpRect, fill)
+            }
+            y += S * 0.062f
+        }
+        return y
     }
 
     private fun drawDead(c: Canvas) {
         val k = min(1f, (deadTimer - 0.8f) * 4f)
-        dim(c, (180 * k).toInt())
+        dim(c, (185 * k).toInt())
         val a = (255 * k).toInt()
-        var y = h * 0.2f
-        text(c, "CAUGHT BY YOUR PAST", w / 2, y, S * 0.065f, ECHO_COLOR, alpha = a)
-        y += S * 0.2f
-        text(c, score.toString(), w / 2, y, S * 0.18f, Color.WHITE, alpha = a)
-        y += S * 0.08f
+        var y = h * 0.15f
+        text(c, if (outOfTime) "THE FUSE BURNED OUT" else "CAUGHT BY YOUR PAST", w / 2, y, S * 0.065f, ECHO_COLOR, alpha = a)
+        y += S * 0.19f
+        text(c, score.toString(), w / 2, y, S * 0.17f, Color.WHITE, alpha = a)
+        y += S * 0.075f
         if (newBest) {
             val pulse = (200 + 55 * sin(t * 8)).toInt()
             text(c, if (daily) "NEW DAILY BEST!" else "NEW BEST!", w / 2, y, S * 0.05f, GOLD, alpha = min(a, pulse))
         } else {
             text(c, if (daily) "DAILY BEST ${store.dailyBest}" else "BEST ${store.best}", w / 2, y, S * 0.045f, 0xFF8888AA.toInt(), alpha = a)
         }
-        y += S * 0.09f
-        text(c, "ORBS $round  ·  CLOSE CALLS $runNear", w / 2, y, S * 0.038f, 0xFFBBBBDD.toInt(), alpha = a)
-        y += S * 0.075f
-        text(c, "+$shardsAwarded ◆", w / 2, y, S * 0.06f, skinColor(), alpha = a)
+        y += S * 0.08f
+        text(c, "ORBS $round  ·  SMASHED $smashed  ·  CLOSE CALLS $runNear", w / 2, y, S * 0.034f, 0xFFBBBBDD.toInt(), alpha = a)
+        y += S * 0.07f
+        val total = shardsAwarded + missionShards + dailyBonus
+        text(c, "+$total ◆", w / 2, y, S * 0.06f, skinColor(), alpha = a)
         if (dailyBonus > 0) {
-            y += S * 0.065f
-            text(c, "DAILY STREAK ${store.streak} 🔥  +$dailyBonus ◆", w / 2, y, S * 0.04f, GOLD, alpha = a)
+            y += S * 0.055f
+            text(c, "DAILY STREAK ${store.streak} 🔥  +$dailyBonus ◆", w / 2, y, S * 0.036f, GOLD, alpha = a)
         }
+        for (m in missionsDone) {
+            y += S * 0.05f
+            text(c, "✓ $m", w / 2, y, S * 0.032f, GOLD, alpha = a)
+        }
+        y += S * 0.09f
+        drawMissionList(c, y, true, a)
         if (k < 1f) return
-        val bw = S * 0.66f; val bh = S * 0.14f
-        var by = h * 0.66f
-        if (!revived && echoes.isNotEmpty()) {
+        val bw = S * 0.66f; val bh = S * 0.13f
+        var by = max(y + S * 0.32f, h * 0.7f)
+        by = min(by, h - bh * 3.4f)
+        if (!revived && (echoes.isNotEmpty() || outOfTime)) {
             val can = store.shards >= REVIVE_COST
             button(c, "revive", w / 2, by, bw, bh, "REWIND", GOLD, can,
-                sub = if (can) "ERASE THAT ECHO · $REVIVE_COST ◆" else "NEED $REVIVE_COST ◆ (YOU HAVE ${store.shards})")
-            by += bh * 1.25f
+                sub = if (can) (if (outOfTime) "REFILL THE FUSE" else "ERASE THAT ECHO") + " · $REVIVE_COST ◆" else "NEED $REVIVE_COST ◆ (YOU HAVE ${store.shards})")
+            by += bh * 1.2f
         }
         button(c, "retry", w / 2, by, bw, bh, "PLAY AGAIN", skinColor())
-        by += bh * 1.25f
+        by += bh * 1.2f
         button(c, "menu", w / 2, by, bw, bh * 0.8f, "MENU", 0xFF8888AA.toInt())
     }
 
@@ -855,7 +1193,7 @@ class Game(ctx: Context) {
         glow(c, lx(t), ly(t), pr * 3.6f, pc, 200)
         fill.color = pc; c.drawCircle(lx(t), ly(t), pr, fill)
         fill.color = Color.WHITE; c.drawCircle(lx(t), ly(t), pr * 0.5f, fill)
-        dim(c, 110)
+        dim(c, 120)
     }
 
     private fun drawTitle(c: Canvas, y: Float) {
@@ -867,7 +1205,7 @@ class Game(ctx: Context) {
         textPaint.shader = LinearGradient(w * 0.2f, 0f, w * 0.8f, 0f, Color.WHITE, skinColor(), Shader.TileMode.CLAMP)
         text(c, "ECHOLOOP", w / 2, y, size, Color.WHITE)
         textPaint.shader = null
-        text(c, "OUTRUN YOUR PAST", w / 2, y + S * 0.075f, S * 0.042f, 0xFF9999BB.toInt())
+        text(c, "OUTRUN YOUR PAST · THEN HUNT IT", w / 2, y + S * 0.075f, S * 0.04f, 0xFF9999BB.toInt())
     }
 
     private fun drawShards(c: Canvas) {
@@ -876,13 +1214,15 @@ class Game(ctx: Context) {
 
     private fun drawMenu(c: Canvas) {
         drawShards(c)
-        drawTitle(c, h * 0.25f)
-        text(c, "BEST ${store.best}", w / 2, h * 0.25f + S * 0.17f, S * 0.05f, Color.WHITE)
+        val ty = h * 0.19f
+        drawTitle(c, ty)
+        text(c, "BEST ${store.best}", w / 2, ty + S * 0.16f, S * 0.05f, Color.WHITE)
+        drawMissionList(c, ty + S * 0.26f, false)
 
-        val bw = S * 0.7f; val bh = S * 0.15f
-        var y = h * 0.52f
+        val bw = S * 0.7f; val bh = S * 0.14f
+        var y = max(h * 0.52f, ty + S * 0.6f)
         button(c, "play", w / 2, y, bw, bh, "PLAY", skinColor())
-        y += bh * 1.3f
+        y += bh * 1.25f
         val streak = store.liveStreak
         val playedToday = store.lastDaily == Store.today()
         val sub = when {
@@ -891,19 +1231,19 @@ class Game(ctx: Context) {
             else -> "NEW EVERY DAY · BONUS ◆"
         }
         button(c, "daily", w / 2, y, bw, bh, "DAILY ECHO", GOLD, sub = sub)
-        y += bh * 1.3f
+        y += bh * 1.25f
         button(c, "shop", w / 2, y, bw, bh, "SKINS", 0xFFC86BFF.toInt())
-        y += bh * 1.3f
+        y += bh * 1.2f
         val sbw = bw * 0.47f
-        button(c, "sound", w / 2 - bw / 2 + sbw / 2, y, sbw, bh * 0.75f, if (store.sound) "SOUND ON" else "SOUND OFF", 0xFF8888AA.toInt())
-        button(c, "music", w / 2 + bw / 2 - sbw / 2, y, sbw, bh * 0.75f, if (store.music) "MUSIC ON" else "MUSIC OFF", 0xFF8888AA.toInt())
-        text(c, "ORBS COLLECTED ${store.totalOrbs}  ·  RUNS ${store.runs}", w / 2, h - S * 0.06f, S * 0.03f, 0xFF666688.toInt())
+        button(c, "sound", w / 2 - bw / 2 + sbw / 2, y, sbw, bh * 0.72f, if (store.sound) "SOUND ON" else "SOUND OFF", 0xFF8888AA.toInt())
+        button(c, "music", w / 2 + bw / 2 - sbw / 2, y, sbw, bh * 0.72f, if (store.music) "MUSIC ON" else "MUSIC OFF", 0xFF8888AA.toInt())
+        text(c, "ORBS COLLECTED ${store.totalOrbs}  ·  RUNS ${store.runs}", w / 2, h - S * 0.05f, S * 0.03f, 0xFF666688.toInt())
     }
 
     private fun drawShop(c: Canvas) {
         drawShards(c)
         text(c, "SKINS", w / 2, h * 0.12f, S * 0.1f, Color.WHITE)
-        text(c, "EARN ◆ BY PLAYING · CLOSE CALLS PAY EXTRA", w / 2, h * 0.12f + S * 0.06f, S * 0.032f, 0xFF9999BB.toInt())
+        text(c, "EARN ◆ BY PLAYING · MISSIONS PAY BIG", w / 2, h * 0.12f + S * 0.06f, S * 0.032f, 0xFF9999BB.toInt())
         val cols = 2
         val gap = S * 0.04f
         val cw = (w - gap * 3) / cols
@@ -917,7 +1257,7 @@ class Game(ctx: Context) {
             btns["skin$i"] = r
             val owned = store.owns(i)
             val equipped = store.skin == i
-            val color = if (s.rainbow) Color.HSVToColor(floatArrayOf(((t * 120f).toInt() / 10 * 10 % 360).toFloat(), 0.75f, 1f)) else s.color
+            val color = if (s.rainbow) rainbow() else s.color
             fill.shader = null
             fill.color = if (pressed == "skin$i") withAlpha(color, 60) else 0xCC0C0C1C.toInt()
             c.drawRoundRect(r, S * 0.03f, S * 0.03f, fill)

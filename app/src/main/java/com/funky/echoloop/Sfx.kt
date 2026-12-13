@@ -33,7 +33,7 @@ class Sfx(ctx: Context) {
     var musicVolume = 0.35f
 
     init {
-        val dir = File(ctx.cacheDir, "sfx_v1").apply { mkdirs() }
+        val dir = File(ctx.cacheDir, "sfx_v2").apply { mkdirs() }
         val sr = 44100
         fun add(name: String, rate: Int = sr, gen: () -> FloatArray) {
             val f = File(dir, "$name.wav")
@@ -46,6 +46,10 @@ class Sfx(ctx: Context) {
         add("shatter") { shatter(sr) }
         add("tap") { tap(sr) }
         add("buy") { buy(sr) }
+        add("smash") { smash(sr) }
+        add("hunt") { hunt(sr) }
+        add("power") { power(sr) }
+        add("tick") { tick(sr) }
         add("music", 22050) { music(22050) }
         pool.setOnLoadCompleteListener { _, id, status ->
             if (status == 0 && id == ids["music"]) {
@@ -75,6 +79,10 @@ class Sfx(ctx: Context) {
     private fun startMusicNow() {
         val id = ids["music"] ?: return
         musicStream = pool.play(id, musicVolume, musicVolume, 0, -1, 1f)
+    }
+
+    fun musicRate(r: Float) {
+        if (musicStream != 0) pool.setRate(musicStream, r.coerceIn(0.5f, 2f))
     }
 
     fun pause() = pool.autoPause()
@@ -157,6 +165,52 @@ class Sfx(ctx: Context) {
                 if (t >= st) s += sin(2 * PI * f * (t - st)) * exp(-(t - st) * 10) * 0.3
             }
             a[i] = s.toFloat()
+        }
+        return a
+    }
+
+    private fun smash(sr: Int): FloatArray {
+        val a = buf(sr, 0.35); val r = Random(5); var lp = 0.0
+        for (i in a.indices) {
+            val t = i.toDouble() / sr
+            val f = 50 + 180 * exp(-t * 30)
+            lp += (r.nextGaussian() - lp) * 0.3
+            val thump = sin(2 * PI * f * t) * exp(-t * 14)
+            val crack = lp * exp(-t * 22) * 0.7
+            val ping = sin(2 * PI * 1760 * t) * exp(-t * 16) * 0.2
+            a[i] = ((thump + crack + ping) * min(1.0, t * 800)).toFloat()
+        }
+        return a
+    }
+
+    private fun hunt(sr: Int): FloatArray {
+        val a = buf(sr, 0.7); var ph = 0.0
+        for (i in a.indices) {
+            val t = i.toDouble() / sr
+            val f = 300 + 900 * (t / 0.7) + 60 * sin(2 * PI * 14 * t)
+            ph += f / sr
+            val sq = if (ph - Math.floor(ph) < 0.5) 1.0 else -1.0
+            val env = min(1.0, t * 50) * min(1.0, (0.7 - t) * 8)
+            a[i] = (sq * 0.3 * env + sin(2 * PI * ph * 2) * 0.2 * env).toFloat()
+        }
+        return a
+    }
+
+    private fun power(sr: Int): FloatArray {
+        val a = buf(sr, 0.4)
+        for (i in a.indices) {
+            val t = i.toDouble() / sr
+            val f = 440 * 2.0.pow(t / 0.15)
+            a[i] = (sin(2 * PI * f * t) * exp(-t * 7) * min(1.0, t * 300) * 0.6).toFloat()
+        }
+        return a
+    }
+
+    private fun tick(sr: Int): FloatArray {
+        val a = buf(sr, 0.06)
+        for (i in a.indices) {
+            val t = i.toDouble() / sr
+            a[i] = (sin(2 * PI * 2400 * t) * exp(-t * 120) * 0.6).toFloat()
         }
         return a
     }

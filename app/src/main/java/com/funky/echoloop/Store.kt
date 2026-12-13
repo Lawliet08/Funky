@@ -33,6 +33,12 @@ class Store(ctx: Context) {
     /** Streak that is still alive today (played today or yesterday). */
     val liveStreak: Int get() = if (lastDaily == today() || lastDaily == yesterday()) streak else 0
 
+    // missions: 3 active slots, each holds a mission type; each type has its own level
+    fun slotType(i: Int) = int("ms$i", i)
+    fun setSlotType(i: Int, type: Int) = put("ms$i", type)
+    fun typeLevel(type: Int) = int("ml$type")
+    fun setTypeLevel(type: Int, lvl: Int) = put("ml$type", lvl)
+
     fun owns(i: Int) = ownedMask and (1 shl i) != 0
     fun own(i: Int) { ownedMask = ownedMask or (1 shl i) }
 
