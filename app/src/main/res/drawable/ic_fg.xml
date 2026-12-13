@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- echo trail -->
+    <path android:fillColor="#33FF2E63" android:pathData="M34,62m-7,0a7,7 0,1 1,14 0a7,7 0,1 1,-14 0" />
+    <path android:fillColor="#66FF2E63" android:pathData="M41,55m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0" />
+    <path android:fillColor="#AAFF2E63" android:pathData="M49,49m-9,0a9,9 0,1 1,18 0a9,9 0,1 1,-18 0" />
+    <!-- loop ring -->
+    <path android:strokeColor="#29F3FF" android:strokeWidth="3" android:fillColor="#00000000"
+        android:pathData="M54,54m-24,0a24,24 0,1 1,48 0a24,24 0,1 1,-48 0" />
+    <!-- player -->
+    <path android:fillColor="#29F3FF" android:pathData="M66,44m-10,0a10,10 0,1 1,20 0a10,10 0,1 1,-20 0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M66,44m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+</vector>
