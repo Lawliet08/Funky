@@ -9,5 +9,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "Echoloop"
+rootProject.name = "NeonCoil"
 include(":app")

@@ -1,7 +1,8 @@
-package com.funky.echoloop
+package com.funky.neoncoil
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Build
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -16,6 +17,15 @@ class GameView(ctx: Context) : SurfaceView(ctx), SurfaceHolder.Callback {
         holder.addCallback(this)
         isFocusable = true
         keepScreenOn = true
+        setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= 28) {
+                val cut = insets.displayCutout
+                synchronized(game) {
+                    game.setInsets((cut?.safeInsetTop ?: 0).toFloat(), (cut?.safeInsetBottom ?: 0).toFloat())
+                }
+            }
+            insets
+        }
     }
 
     override fun surfaceCreated(h: SurfaceHolder) = start()
@@ -27,7 +37,7 @@ class GameView(ctx: Context) : SurfaceView(ctx), SurfaceHolder.Callback {
     private fun start() {
         if (running) return
         running = true
-        thread = Thread(::loop, "echoloop-game").also { it.start() }
+        thread = Thread(::loop, "neoncoil-game").also { it.start() }
     }
 
     private fun stop() {
@@ -45,7 +55,9 @@ class GameView(ctx: Context) : SurfaceView(ctx), SurfaceHolder.Callback {
             acc += ((now - last) / 1e9).coerceAtMost(0.1)
             last = now
             synchronized(game) {
-                while (acc >= step) { game.update(step.toFloat()); acc -= step }
+                var n = 0
+                while (acc >= step && n < 4) { game.update(step.toFloat()); acc -= step; n++ }
+                if (n == 4) acc = 0.0
             }
             val c = try { holder.lockHardwareCanvas() } catch (_: Exception) { null }
             if (c == null) { Thread.sleep(8); continue }

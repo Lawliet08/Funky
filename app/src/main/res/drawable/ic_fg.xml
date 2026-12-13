@@ -2,14 +2,19 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <!-- echo trail -->
-    <path android:fillColor="#33FF2E63" android:pathData="M34,62m-7,0a7,7 0,1 1,14 0a7,7 0,1 1,-14 0" />
-    <path android:fillColor="#66FF2E63" android:pathData="M41,55m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0" />
-    <path android:fillColor="#AAFF2E63" android:pathData="M49,49m-9,0a9,9 0,1 1,18 0a9,9 0,1 1,-18 0" />
-    <!-- loop ring -->
-    <path android:strokeColor="#29F3FF" android:strokeWidth="3" android:fillColor="#00000000"
-        android:pathData="M54,54m-24,0a24,24 0,1 1,48 0a24,24 0,1 1,-48 0" />
-    <!-- player -->
-    <path android:fillColor="#29F3FF" android:pathData="M66,44m-10,0a10,10 0,1 1,20 0a10,10 0,1 1,-20 0" />
-    <path android:fillColor="#FFFFFF" android:pathData="M66,44m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+    <!-- coiled body: magenta tail fading into cyan -->
+    <path android:strokeColor="#FF2EC4" android:strokeWidth="7" android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M54,78 A24,24 0 0 1 30,54" />
+    <path android:strokeColor="#B06CF0" android:strokeWidth="8" android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M30,54 A24,24 0 0 1 54,30" />
+    <path android:strokeColor="#2EF2FF" android:strokeWidth="9" android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M54,30 A24,24 0 0 1 76,60" />
+    <!-- crushed enemies inside -->
+    <path android:fillColor="#FF3B6B" android:pathData="M47,51m-4,0a4,4 0 1,1 8,0a4,4 0 1,1 -8,0" />
+    <path android:fillColor="#FF3B6B" android:pathData="M58,57m-3.5,0a3.5,3.5 0 1,1 7,0a3.5,3.5 0 1,1 -7,0" />
+    <path android:fillColor="#FFE14D" android:pathData="M55,46m-2.5,0a2.5,2.5 0 1,1 5,0a2.5,2.5 0 1,1 -5,0" />
+    <!-- head -->
+    <path android:fillColor="#2EF2FF" android:pathData="M74,66m-8,0a8,8 0 1,1 16,0a8,8 0 1,1 -16,0" />
+    <path android:fillColor="#070814" android:pathData="M72,69m-1.8,0a1.8,1.8 0 1,1 3.6,0a1.8,1.8 0 1,1 -3.6,0" />
+    <path android:fillColor="#070814" android:pathData="M77,64m-1.8,0a1.8,1.8 0 1,1 3.6,0a1.8,1.8 0 1,1 -3.6,0" />
 </vector>

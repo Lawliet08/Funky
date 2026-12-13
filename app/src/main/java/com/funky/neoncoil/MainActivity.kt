@@ -1,4 +1,4 @@
-package com.funky.echoloop
+package com.funky.neoncoil
 
 import android.app.Activity
 import android.os.Build
